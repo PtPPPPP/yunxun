@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useMemo, useState } from "react";
 
 import { AuthScreen } from "./components/AuthScreen";
 import { AppInfoDialog } from "./components/AppInfoDialog";
@@ -9,21 +9,17 @@ import { TopBar } from "./components/TopBar";
 import { HomeWorkspace } from "./components/HomeWorkspace";
 import { OnboardingPanel } from "./components/OnboardingPanel";
 import { GuestAccountPanel } from "./components/GuestAccountPanel";
-import { useAsyncGuard } from "./hooks/useAsyncGuard";
+import { useLedgerDialog } from "./hooks/useLedgerDialog";
+import { useDecisionWorkspace } from "./hooks/useDecisionWorkspace";
 import { useAccountGuard } from "./hooks/useAccountGuard";
 import { SessionBoundary } from "./hooks/useSessionBoundary";
 import { useAuthSession, SessionResetReason } from "./hooks/useAuthSession";
 import { UnsavedChangesProvider, useRequestLeave } from "./hooks/useUnsavedChanges";
-import { useDialogFocus } from "./hooks/useDialogFocus";
 import { usePlots } from "./hooks/usePlots";
 import { useSeasons } from "./hooks/useSeasons";
 import { useTasks } from "./hooks/useTasks";
-import { api, getErrorMessage } from "./lib/api";
-import { matchRecordSeason } from "./lib/recordSeason";
 import { todayIso } from "./lib/date";
-import { LedgerDraft, taskLedgerDraft } from "./lib/taskLedger";
-import { newSubmissionId } from "./lib/submission";
-import { EconomicsFilters, FarmTask, FeatureKey } from "./types";
+import { EconomicsFilters, FeatureKey } from "./types";
 
 const DecisionWorkspace = lazy(() =>
   import("./components/DecisionWorkspace").then((module) => ({ default: module.DecisionWorkspace })),
@@ -34,25 +30,12 @@ const PlotsWorkspace = lazy(() =>
 const LedgerWorkspace = lazy(() =>
   import("./components/LedgerWorkspace").then((module) => ({ default: module.LedgerWorkspace })),
 );
-const FarmRecordForm = lazy(() =>
-  import("./components/FarmRecordForm").then((module) => ({ default: module.FarmRecordForm })),
-);
 const TasksWorkspace = lazy(() =>
   import("./components/TasksWorkspace").then((module) => ({ default: module.TasksWorkspace })),
 );
 const StatsWorkspace = lazy(() =>
   import("./components/StatsWorkspace").then((module) => ({ default: module.StatsWorkspace })),
 );
-
-const defaultDecisionForm = { crop: "玉米", stage: "快速生长期", rainProb: 55, soilMoisture: 42, temperature: 24.5 };
-
-type DecisionAdvice = {
-  input: typeof defaultDecisionForm;
-  plotId: string;
-  plotName: string;
-  reply: string;
-  saved: boolean;
-};
 
 export default function App() {
   return <SessionBoundary><UnsavedChangesProvider><AppContent /></UnsavedChangesProvider></SessionBoundary>;
@@ -62,45 +45,17 @@ function AppContent() {
   const requestLeave = useRequestLeave();
   const [error, setError] = useState("");
   const [activeFeature, setActiveFeature] = useState<FeatureKey>("home");
-  const [completedTask, setCompletedTask] = useState<FarmTask | null>(null);
-  const [quickEntry, setQuickEntry] = useState<{ key: string; draft: LedgerDraft; task?: FarmTask } | null>(null);
   const [notice, setNotice] = useState("");
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
   const [plotRequest, setPlotRequest] = useState<{ key: number; seasonPlotId?: string }>({ key: 0 });
   const [economicsFilters, setEconomicsFilters] = useState<EconomicsFilters>({ plot_id: "", season_id: "", year: "", data_scope: "real" });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [infoPanel, setInfoPanel] = useState<"help" | "about" | null>(null);
-  const recordDialog = useRef<HTMLElement>(null);
-  useDialogFocus(recordDialog, quickEntry !== null, () => requestLeave(closeQuickEntry));
   const navigate = (feature: FeatureKey) => {
     if (feature === activeFeature) return;
     requestLeave(() => { setActiveFeature(feature); setSidebarOpen(false); setError(""); });
   };
-  const [decisionForm, setDecisionForm] = useState(defaultDecisionForm);
-  const [decisionResult, setDecisionResult] = useState<DecisionAdvice | null>(null);
-  const decisionResultRef = useRef<DecisionAdvice | null>(null);
-  const decisionVersion = useRef(0);
-  const generatingVersion = useRef<number | null>(null);
-  const [decisionBusy, setDecisionBusy] = useState(false);
-  const adviceSaveAction = useAsyncGuard();
-  const updateDecisionResult = useCallback((result: DecisionAdvice | null) => {
-    decisionResultRef.current = result;
-    setDecisionResult(result);
-  }, []);
-  const invalidateDecision = useCallback(() => {
-    // 输入即使改回原值也换版，不能让旧请求重新激活建议。
-    ++decisionVersion.current;
-    updateDecisionResult(null);
-    setDecisionBusy(false);
-  }, [updateDecisionResult]);
-  const [selectedPlotId, setSelectedPlotId] = useState("");
-  const resetDecisionView = useCallback(() => {
-    setDecisionForm(defaultDecisionForm);
-    invalidateDecision();
-    setSelectedPlotId("");
-  }, [invalidateDecision]);
-
-  const resetWorkspace = useCallback((reason: SessionResetReason) => {
+  function resetWorkspace(reason: SessionResetReason) {
     resetDecisionView();
     setSidebarOpen(false);
     setCompletedTask(null);
@@ -112,7 +67,7 @@ function AppContent() {
       setActiveFeature("home");
     }
     if (reason === "logout") setInfoPanel(null);
-  }, [resetDecisionView]);
+  }
   const {
     health, bootLoading, user, logoutPending, logoutBusy, retryLogout,
     authMode, setAuthMode, authForm, setAuthForm, authBusy, handleAuthSubmit, handleGuestLogin,
@@ -124,7 +79,10 @@ function AppContent() {
   const plots = usePlots({ accountId, onError: setError });
   const tasks = useTasks({ accountId, onError: setError, onChanged: plots.refresh });
   const seasons = useSeasons({ accountId, onError: setError, onChanged: plots.refresh });
-
+  const { resetDecisionView, invalidateDecision, setSelectedPlotId, setDecisionForm, props: decisionProps } =
+    useDecisionWorkspace(plots.items, tasks.create, accountCurrent, setError);
+  const { completedTask, setCompletedTask, setQuickEntry, openQuickRecord, openTaskRecord, handleToggleTask, dialog } =
+    useLedgerDialog({ plots, tasks, seasons, error, setError, setNotice, setActiveFeature });
   const taskSummary = useMemo(() => {
     const today = todayIso();
     return {
@@ -133,48 +91,6 @@ function AppContent() {
       overdue: tasks.items.filter((item) => item.due_on < today).length,
     };
   }, [tasks.items]);
-
-  async function handleToggleTask(task: FarmTask) {
-    const updated = await tasks.toggle(task);
-    if (updated?.done) {
-      setCompletedTask(updated);
-      setNotice("");
-    } else if (updated && completedTask?.id === task.id) {
-      setCompletedTask(null);
-    }
-    return updated;
-  }
-
-  function openTaskRecord(task: FarmTask) {
-    if (!task.done) return;
-    setError("");
-    setQuickEntry({ key: newSubmissionId(), draft: taskLedgerDraft(task, seasons.items), task });
-  }
-
-  function closeQuickEntry() {
-    setQuickEntry(null);
-    setError("");
-  }
-
-  function openQuickRecord(plotId = "", seasonId?: string) {
-    setError("");
-    setNotice("");
-    if (plots.items.length === 0) {
-      setActiveFeature("plots");
-      setNotice("请先登记地块，再记一笔农活。");
-      return;
-    }
-    const recordDate = todayIso();
-    const draftSeasonId = seasonId ?? matchRecordSeason(seasons.items, plotId, recordDate).season?.id;
-    const draft: LedgerDraft = {
-      plot_id: plotId,
-      happened_on: recordDate,
-      kind: "施肥",
-      detail: "",
-      ...(draftSeasonId ? { season_id: draftSeasonId } : {}),
-    };
-    requestLeave(() => setQuickEntry({ key: newSubmissionId(), draft }));
-  }
 
   function handleFirstStep(step: "plot" | "season" | "record", plotId: string | null) {
     if (step === "record" && plotId) {
@@ -199,74 +115,12 @@ function AppContent() {
     await Promise.all([plots.refresh(), seasons.refresh(), tasks.refresh()]);
   }
 
-  async function handleSaveAdviceAsTask() {
-    // 标题、地块和内容始终从同一次生成的快照读取。
-    const advice = decisionResultRef.current;
-    if (!advice || advice.saved || !accountCurrent()) return;
-    await adviceSaveAction.run(async () => {
-      const created = await tasks.create({
-        plot_id: advice.plotId || null,
-        title: `${advice.input.crop}：按今日建议安排农活`,
-        due_on: todayIso(),
-        notes: `生成时地块：${advice.plotName || "未关联地块"}\n${advice.reply}`.slice(0, 1000),
-      });
-      if (!accountCurrent() || decisionResultRef.current !== advice) return;
-      if (created) updateDecisionResult({ ...advice, saved: true });
-    });
-  }
 
   /** 建地块会顺带建出第一茬、删地块会连带删茬，所以地块变更后要刷新茬次列表。 */
   async function withSeasonRefresh<T>(operation: () => Promise<T>): Promise<T> {
     const result = await operation();
     await seasons.refresh();
     return result;
-  }
-
-  function handleDecisionChange(field: keyof typeof defaultDecisionForm, value: string | number) {
-    if (adviceSaveAction.isRunning() || decisionForm[field] === value) return;
-    invalidateDecision();
-    setError("");
-    setDecisionForm((current) => ({ ...current, [field]: value }));
-  }
-
-  function handleDecisionPlotChange(plotId: string) {
-    if (adviceSaveAction.isRunning() || selectedPlotId === plotId) return;
-    invalidateDecision();
-    setError("");
-    setSelectedPlotId(plotId);
-    const plot = plots.items.find((item) => item.id === plotId);
-    if (plot) setDecisionForm((current) => ({ ...current, crop: plot.crop }));
-  }
-
-  async function handleDecisionSubmit() {
-    // 同版本重复点击忽略；改过输入后允许新版本先完成。
-    if (!accountCurrent() || adviceSaveAction.isRunning() || generatingVersion.current === decisionVersion.current) return;
-    const version = ++decisionVersion.current;
-    generatingVersion.current = version;
-    const input = { ...decisionForm };
-    const plotId = selectedPlotId;
-    const plotName = plots.items.find((item) => item.id === plotId)?.name ?? "";
-    updateDecisionResult(null);
-    setDecisionBusy(true);
-    setError("");
-    const current = () => accountCurrent() && decisionVersion.current === version;
-    try {
-      const response = await api.post<{ success: true; reply: string }>("/api/decision", {
-        crop: input.crop,
-        stage: input.stage,
-        rain_prob: input.rainProb,
-        soil_moisture: input.soilMoisture,
-        temperature: input.temperature,
-      });
-      if (!current()) return;
-      updateDecisionResult({ input, plotId, plotName, reply: response.data.reply, saved: false });
-      setError("");
-    } catch (requestError) {
-      if (current()) setError(getErrorMessage(requestError));
-    } finally {
-      if (current()) setDecisionBusy(false);
-      if (generatingVersion.current === version) generatingVersion.current = null;
-    }
   }
 
   if (logoutPending) {
@@ -289,13 +143,10 @@ function AppContent() {
         {error && <div className="toast-banner">{error}</div>}
         {notice && <p className="panel" role="status">{notice}</p>}
         {recovering ? <PasswordRecovery onReturnToLogin={returnToLogin} /> : <AuthScreen
-          mode={authMode}
-          loading={authBusy}
-          form={authForm}
-          onModeChange={setAuthMode}
+          mode={authMode} loading={authBusy}
+          form={authForm} onModeChange={setAuthMode}
           onChange={(field, value) => setAuthForm((current) => ({ ...current, [field]: value }))}
-          onSubmit={handleAuthSubmit}
-          onGuestLogin={() => void handleGuestLogin()}
+          onSubmit={handleAuthSubmit} onGuestLogin={() => void handleGuestLogin()}
           onRecovery={startRecovery}
         />}
       </div>
@@ -312,24 +163,20 @@ function AppContent() {
         onClick={() => setSidebarOpen(false)}
       />
       <Sidebar
-        user={user}
-        activeFeature={activeFeature}
+        user={user} activeFeature={activeFeature}
         settingsName={settingsName}
-        mobileOpen={sidebarOpen}
-        settingsBusy={settingsBusy}
+        mobileOpen={sidebarOpen} settingsBusy={settingsBusy}
         onClose={() => setSidebarOpen(false)}
         onFeatureChange={navigate}
         onSettingsNameChange={setSettingsName}
-        onOpenHelp={() => setInfoPanel("help")}
-        onOpenAbout={() => setInfoPanel("about")}
+        onOpenHelp={() => setInfoPanel("help")} onOpenAbout={() => setInfoPanel("about")}
         onSaveSettings={() => void handleSaveSettings()}
         onLogout={() => requestLeave(() => { void handleLogout(); })}
       />
 
       <main className="workspace">
         <TopBar
-          health={health}
-          activeFeature={activeFeature}
+          health={health} activeFeature={activeFeature}
           taskSummary={taskSummary}
           onOpenNavigation={() => setSidebarOpen(true)}
         />
@@ -358,24 +205,7 @@ function AppContent() {
 
         {activeFeature === "decision" && (
           <Suspense fallback={<div className="panel panel--loading">正在加载今日农活模块...</div>}>
-            <DecisionWorkspace
-              crop={decisionForm.crop}
-              stage={decisionForm.stage}
-              rainProb={decisionForm.rainProb}
-              soilMoisture={decisionForm.soilMoisture}
-              temperature={decisionForm.temperature}
-              result={decisionResult?.reply ?? ""}
-              resultContext={decisionResult ? `生成时地块：${decisionResult.plotName || "未关联地块"}；作物：${decisionResult.input.crop}；生长期：${decisionResult.input.stage}` : ""}
-              busy={decisionBusy}
-              saving={adviceSaveAction.busy}
-              plots={plots.items}
-              selectedPlotId={selectedPlotId}
-              onChange={handleDecisionChange}
-              onPlotChange={handleDecisionPlotChange}
-              onSubmit={() => void handleDecisionSubmit()}
-              onSaveAdviceAsTask={() => void handleSaveAdviceAsTask()}
-              adviceSaved={decisionResult?.saved ?? false}
-            />
+            <DecisionWorkspace {...decisionProps} />
           </Suspense>
         )}
 
@@ -383,10 +213,8 @@ function AppContent() {
           <Suspense fallback={<div className="panel panel--loading">正在加载农事台账...</div>}>
             <LedgerWorkspace
               key={`${user.id}:${workspaceRevision}`}
-              plots={plots.items}
-              seasons={seasons.items}
-              onError={setError}
-              onRecordsChanged={plots.refresh}
+              plots={plots.items} seasons={seasons.items}
+              onError={setError} onRecordsChanged={plots.refresh}
               onQuickTask={tasks.create}
             />
           </Suspense>
@@ -396,10 +224,8 @@ function AppContent() {
           <Suspense fallback={<div className="panel panel--loading">正在加载地块档案...</div>}>
             <PlotsWorkspace
               key={`${workspaceRevision}:${plotRequest.key}`} initialSeasonPlotId={plotRequest.seasonPlotId}
-              plots={plots.items}
-              seasons={seasons.items}
-              loading={plots.loading}
-              busy={plots.busy}
+              plots={plots.items} seasons={seasons.items}
+              loading={plots.loading} busy={plots.busy}
               seasonBusy={seasons.busy}
               onCreate={(payload) => withSeasonRefresh(() => plots.create(payload))}
               onUpdate={(plotId, payload) => withSeasonRefresh(() => plots.update(plotId, payload))}
@@ -429,13 +255,10 @@ function AppContent() {
           <Suspense fallback={<div className="panel panel--loading">正在加载农事待办...</div>}>
             <TasksWorkspace
               key={workspaceRevision}
-              tasks={tasks.items}
-              recentDone={tasks.recentDone}
+              tasks={tasks.items} recentDone={tasks.recentDone}
               plots={plots.items}
-              loading={tasks.loading}
-              busy={tasks.busy}
-              onCreate={tasks.create}
-              onUpdate={tasks.update}
+              loading={tasks.loading} busy={tasks.busy}
+              onCreate={tasks.create} onUpdate={tasks.update}
               onToggle={handleToggleTask}
               onRecord={(task) => requestLeave(() => openTaskRecord(task))}
               onRemove={tasks.remove}
@@ -461,59 +284,12 @@ function AppContent() {
 
       </main>
 
-      {quickEntry && (
-        <div className="dialog-backdrop">
-          <section
-            ref={recordDialog}
-            tabIndex={-1}
-            className="record-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="record-dialog-title"
-          >
-            <h3 id="record-dialog-title">{quickEntry.task ? "从已完成待办记账" : "记一笔农活"}</h3>
-            {quickEntry.task && (
-              <p>来自「{quickEntry.task.title}」。日期取实际完成日；请核对作业类型、日期和内容。{!quickEntry.task.plot_id && "这条是杂事，请先选择地块。"}取消或保存失败不会重新打开待办。</p>
-            )}
-            {error && <p className="form-warning" role="alert">{error}</p>}
-            {plots.items.length === 0 ? (
-              <>
-                <p>农事台账需要关联地块，请先登记一块地。</p>
-                <button className="primary-button" type="button" onClick={() => { setQuickEntry(null); setActiveFeature("plots"); }}>登记地块</button>
-                <button className="ghost-button" type="button" onClick={() => setQuickEntry(null)}>取消记账</button>
-              </>
-            ) : (
-              <Suspense fallback={<p>正在加载记账表单...</p>}>
-                <section className="workspace-grid">
-                  <FarmRecordForm
-                    key={quickEntry.key}
-                    compact
-                    plots={plots.items}
-                    seasons={seasons.items}
-                    initialDraft={quickEntry.draft}
-                    initialSubmissionId={quickEntry.task?.id}
-                    onError={setError}
-                    onRecordsChanged={plots.refresh}
-                    onQuickTask={tasks.create}
-                    onCancel={closeQuickEntry}
-                    onSaved={() => {
-                      setQuickEntry(null);
-                      setCompletedTask(null);
-                      setNotice("已记入台账，可到统计面板查看收支。");
-                    }}
-                  />
-                </section>
-              </Suspense>
-            )}
-          </section>
-        </div>
-      )}
+      {dialog}
 
       {infoPanel && (
         <AppInfoDialog
           page={infoPanel}
-          appName={health.app_name}
-          appVersion={health.app_version}
+          appName={health.app_name} appVersion={health.app_version}
           onClose={() => setInfoPanel(null)}
         />
       )}
