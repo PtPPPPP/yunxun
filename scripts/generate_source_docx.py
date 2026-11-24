@@ -10,7 +10,7 @@
   - 页眉：宋体（SimSun）10.5pt 加粗、居中、段后 3pt
   - 代码：Consolas 7.5pt（东亚回退宋体）、行距固定 8.5pt、段前段后 0
   - 分页：每个新页面的页眉段设置 page_break_before
-  - 内容：与 source-code.txt 逐行 100% 一致（184 页，每页 1 行页眉 + 50 行正文）
+  - 内容：与 source-code.txt 逐行 100% 一致（每页一行页眉，末页正文可不足 50 行）
 
 用法：
   python scripts/generate_source_docx.py
