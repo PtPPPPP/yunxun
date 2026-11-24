@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
+
 import argparse
 import io
 import math
@@ -109,76 +111,43 @@ def is_excluded(path: Path) -> bool:
     )
 
 
-def category_for_path(path: Path) -> str:
+GROUPS = (
+    ("后端入口", ("backend/main.py", "backend/app/main.py")),
+    ("数据库基线", ("backend/app/core/database.py",)),
+    ("接口数据模型", ("backend/app/schemas.py",)),
+    ("业务路由", ("backend/app/api/routes/farm.py", "backend/app/api/routes/auth.py", "backend/app/api/routes/tools.py")),
+    ("业务服务", ("backend/app/services/farm.py", "backend/app/services/auth.py", "backend/app/services/exports.py",
+                 "backend/app/services/decision.py", "backend/app/services/tools.py")),
+    ("业务数据访问", tuple(f"backend/app/repositories_{domain}.py" for domain in
+                       ("plots", "seasons", "records", "tasks", "economics", "tools", "users", "account", "onboarding", "trash"))),
+    ("后端其他源码", ("backend/*",)),
+    ("前端入口", ("frontend/src/main.tsx",)),
+    ("前端服务与类型", ("frontend/src/lib/api.ts", "frontend/src/lib/*", "frontend/src/types.ts")),
+    ("前端样式", ("frontend/src/*.css",)),
+    ("前端 Hooks", ("frontend/src/hooks/*",)),
+    ("前端辅助组件", tuple(f"frontend/src/components/{name}.tsx" for name in
+                       ("AppInfoDialog", "ConfirmDialog", "Sidebar", "TopBar", "CsvExportButton"))),
+    ("业务组件", tuple(f"frontend/src/components/{name}.tsx" for name in
+                   ("AuthScreen", "AccountSecurity", "GuestAccountPanel", "HomeWorkspace", "OnboardingPanel",
+                    "DecisionWorkspace", "TrashWorkspace", "PlotsWorkspace", "RecordSeasonField", "LedgerWorkspace",
+                    "FarmRecordForm", "TasksWorkspace", "StatsWorkspace", "EconomicsPanel"))),
+    ("前端其他源码", ("frontend/src/components/*",)),
+    ("前端主页面", ("frontend/src/App.tsx",)),
+)
+
+
+def source_sort_key(path: Path) -> tuple[int, int, str]:
     relative = path.relative_to(PROJECT_ROOT).as_posix()
-    if relative == "backend/main.py":
-        return "后端入口"
-    if relative == "backend/app/main.py":
-        return "后端应用入口"
-    if relative.startswith("backend/app/api/"):
-        return "后端 API"
-    if relative.startswith("backend/app/services/"):
-        return "后端业务逻辑"
-    if relative == "backend/app/schemas.py":
-        return "后端数据模型"
-    if relative == "backend/app/repositories.py":
-        return "后端数据访问"
-    if relative.startswith("backend/app/core/"):
-        return "后端核心工具"
-    if relative.startswith("backend/"):
-        return "后端其他源码"
-    if relative == "frontend/src/main.tsx":
-        return "前端入口"
-    if relative == "frontend/src/App.tsx":
-        return "前端主页面"
-    if "/pages/" in relative or "/routes/" in relative:
-        return "前端页面与路由"
-    if "/components/" in relative:
-        return "前端组件"
-    if "/hooks/" in relative:
-        return "前端 Hooks"
-    if "/services/" in relative or "/lib/api" in relative:
-        return "前端服务与 API"
-    if "/stores/" in relative or "/state/" in relative:
-        return "前端状态管理"
-    if "/utils/" in relative or "/lib/" in relative:
-        return "前端工具"
-    if path.suffix.casefold() in STYLE_EXTENSIONS:
-        return "前端核心样式"
-    return "前端其他源码"
+    for index, (_, patterns) in enumerate(GROUPS):
+        for priority, pattern in enumerate(patterns):
+            if fnmatchcase(relative, pattern):
+                return index, priority, relative
+    return len(GROUPS), 0, relative
 
 
-CATEGORY_ORDER = {
-    name: index
-    for index, name in enumerate(
-        (
-            "后端入口",
-            "后端应用入口",
-            "后端 API",
-            "后端业务逻辑",
-            "后端数据模型",
-            "后端数据访问",
-            "后端核心工具",
-            "后端其他源码",
-            "前端入口",
-            "前端主页面",
-            "前端页面与路由",
-            "前端组件",
-            "前端 Hooks",
-            "前端服务与 API",
-            "前端状态管理",
-            "前端工具",
-            "前端其他源码",
-            "前端核心样式",
-        )
-    )
-}
-
-
-def source_sort_key(path: Path) -> tuple[int, str]:
-    category = category_for_path(path)
-    relative = path.relative_to(PROJECT_ROOT).as_posix().casefold()
-    return CATEGORY_ORDER[category], relative
+def category_for_path(path: Path) -> str:
+    index = source_sort_key(path)[0]
+    return GROUPS[index][0] if index < len(GROUPS) else "其他源码"
 
 
 def iter_source_paths() -> list[Path]:
@@ -305,6 +274,26 @@ def render_source_material(source_files: list[SourceFile], statistics: SourceSta
     return "\n\f\n".join(pages) + "\n"
 
 
+def boundary_report(source_files: list[SourceFile], statistics: SourceStatistics) -> list[str]:
+    report = []
+    for label, first, last in (
+        ("前 30 页", 1, min(30 * LINES_PER_PAGE, statistics.total_lines)),
+        ("后 30 页", max(0, statistics.total_pages - 30) * LINES_PER_PAGE + 1, statistics.total_lines),
+    ):
+        report.append(f"{label}（累计材料行 {first}–{last}）")
+        offset = 0
+        business_lines = 0
+        for item in source_files:
+            start, end = max(offset + 1, first), min(offset + item.line_count, last)
+            offset += item.line_count
+            if start <= end:
+                report.append(f"  {start}–{end}  {item.relative_path.as_posix()}")
+                if item.category in {"接口数据模型", "业务路由", "业务服务", "业务数据访问", "业务组件", "前端主页面"}:
+                    business_lines += end - start + 1
+        report.append(f"业务模块材料行数：{business_lines}")
+    return report
+
+
 def render_manifest(source_files: list[SourceFile], statistics: SourceStatistics) -> str:
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
     lines = [
@@ -328,8 +317,8 @@ def render_manifest(source_files: list[SourceFile], statistics: SourceStatistics
         "",
         "固定排序规则",
         "-" * 72,
-        "分类顺序：后端入口 → API → 业务逻辑 → 数据模型/访问 → 核心工具 → 前端入口 → 页面/组件 → 服务/工具 → 样式。",
-        "同一分类内按相对路径字典序排列；相同仓库状态下重复运行顺序一致。",
+        " → ".join(name for name, _ in GROUPS),
+        "同一通配规则内按相对路径排序。",
         "",
         "实际纳入文件",
         "-" * 72,
@@ -342,6 +331,7 @@ def render_manifest(source_files: list[SourceFile], statistics: SourceStatistics
             f"{index:02d}. [{source_file.category}] {relative} | {source_file.line_count} 行 | 材料行 {material_line}-{end_line}"
         )
         material_line = end_line + 1
+    lines.extend(["", *boundary_report(source_files, statistics)])
     return "\n".join(lines) + "\n"
 
 
@@ -384,6 +374,7 @@ def print_statistics(source_files: list[SourceFile], statistics: SourceStatistic
     print(f"前端源码：{statistics.frontend_lines} 行（其中样式 {statistics.style_lines} 行）")
     print(f"有效源码总计：{statistics.total_lines} 行")
     print(f"按每页 {LINES_PER_PAGE} 行生成：{statistics.total_pages} 页")
+    print("\n".join(boundary_report(source_files, statistics)))
     print("\n文件顺序：")
     for index, source_file in enumerate(source_files, start=1):
         print(f"{index:02d}. [{source_file.category}] {source_file.relative_path.as_posix()} ({source_file.line_count} 行)")
