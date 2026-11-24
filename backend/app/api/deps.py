@@ -4,6 +4,10 @@ from backend.app.core.security import session_reference
 from backend.app.services.auth import get_current_user_from_header
 
 
+def get_client_host(request: Request) -> str:
+    return request.client.host if request.client else "local"
+
+
 def get_session_reference(request: Request, authorization: str | None = Header(default=None)) -> str:
     token = request.cookies.get("yunxun_session")
     if not token and authorization and authorization.startswith("Bearer "):

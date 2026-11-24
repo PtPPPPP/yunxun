@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.app import repositories_trash as trash
-from backend.app.api.deps import get_current_user
+from backend.app.api.deps import get_client_host, get_current_user
 from backend.app.core.audit import log_event
 from backend.app.core.exceptions import success_payload
 from backend.app.core.pagination import decode_cursor, encode_cursor
@@ -97,10 +97,9 @@ def list_plots_api(user: dict[str, str] = Depends(get_current_user)) -> dict[str
 @router.post("/plots")
 def create_plot_api(
     request: PlotCreateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     plot = create_user_plot(
         user_id=user["id"],
         client_host=client_host,
@@ -119,10 +118,9 @@ def create_plot_api(
 def update_plot_api(
     plot_id: str,
     request: PlotUpdateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     plot = update_user_plot(
         plot_id=plot_id,
         user_id=user["id"],
@@ -141,11 +139,10 @@ def update_plot_api(
 @router.delete("/plots/{plot_id}")
 def delete_plot_api(
     plot_id: str,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     expected_revision: str | None = Query(default=None, max_length=128),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     removed_records, removed_tasks = delete_user_plot(plot_id, user["id"], client_host, expected_revision)
     return success_payload(
         message="地块已移入回收站，关联资料保留，可在回收站恢复。",
@@ -227,10 +224,9 @@ def list_farm_records_api(
 @router.post("/farm-records")
 def create_farm_record_api(
     request: FarmRecordSubmissionRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     record = create_user_farm_record(
         user_id=user["id"],
         client_host=client_host,
@@ -271,11 +267,10 @@ def farm_economics_csv_api(
 def update_farm_record_api(
     record_id: str,
     request: FarmRecordCreateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
     """与新增共用完整表单，整体替换业务字段；省略 season_id 时重新按日期匹配。"""
-    client_host = http_request.client.host if http_request.client else "local"
     record = update_user_farm_record(record_id, user["id"], client_host, **record_write_values(request))
     return success_payload(record=record)
 
@@ -283,10 +278,9 @@ def update_farm_record_api(
 @router.delete("/farm-records/{record_id}")
 def delete_farm_record_api(
     record_id: str,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     delete_user_farm_record(record_id, user["id"], client_host)
     return success_payload(message="农事记录已移入回收站，可在回收站恢复。")
 
@@ -322,10 +316,9 @@ def list_farm_tasks_api(user: dict[str, str] = Depends(get_current_user)) -> dic
 @router.post("/farm-tasks")
 def create_farm_task_api(
     request: FarmTaskCreateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     task = create_user_farm_task(
         user_id=user["id"],
         client_host=client_host,
@@ -341,10 +334,9 @@ def create_farm_task_api(
 def update_farm_task_api(
     task_id: str,
     request: FarmTaskUpdateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     task = update_user_farm_task(
         task_id=task_id,
         user_id=user["id"],
@@ -361,10 +353,9 @@ def update_farm_task_api(
 @router.delete("/farm-tasks/{task_id}")
 def delete_farm_task_api(
     task_id: str,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     delete_user_farm_task(task_id, user["id"], client_host)
     return success_payload(message="待办事项已删除。")
 
@@ -380,10 +371,9 @@ def list_seasons_api(
 @router.post("/seasons")
 def create_season_api(
     request: SeasonCreateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     season = create_user_season(
         user_id=user["id"],
         client_host=client_host,
@@ -399,10 +389,9 @@ def create_season_api(
 def update_season_api(
     season_id: str,
     request: SeasonUpdateRequest,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     season = update_user_season(
         season_id=season_id,
         user_id=user["id"],
@@ -418,9 +407,8 @@ def update_season_api(
 @router.delete("/seasons/{season_id}")
 def delete_season_api(
     season_id: str,
-    http_request: Request,
+    client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    client_host = http_request.client.host if http_request.client else "local"
     delete_user_season(season_id, user["id"], client_host)
     return success_payload(message="茬次已删除，它的作业记录已变为未归茬。")

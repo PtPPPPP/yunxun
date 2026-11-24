@@ -2,7 +2,7 @@ import secrets
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
-from backend.app.api.deps import get_current_user, get_session_reference
+from backend.app.api.deps import get_client_host, get_current_user, get_session_reference
 from backend.app.core.exceptions import success_payload
 from backend.app.repositories import public_user
 from backend.app.schemas import GuestUpgradeRequest, LoginRequest, LogoutRequest, ProfileUpdateRequest, RegisterRequest, PasswordChangeRequest, PasswordProofRequest, PasswordRecoveryRequest
@@ -51,12 +51,11 @@ def recovery_code_api(request: PasswordProofRequest, response: Response, user: d
 
 
 @router.post("/recover-password")
-def recover_password_api(request: PasswordRecoveryRequest, http_request: Request, response: Response) -> dict[str, object]:
-    _limit_auth(http_request)
-    host = http_request.client.host if http_request.client else "local"
+def recover_password_api(request: PasswordRecoveryRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+    _limit_auth(client_host)
     credential_rate_limiter.cleanup()
     # 存在、不存在、访客和未启用恢复的账号走同一限流与错误路径。
-    credential_rate_limiter.check(f"recover-ip:{safe_fingerprint(host)}", 20, 600)
+    credential_rate_limiter.check(f"recover-ip:{safe_fingerprint(client_host)}", 20, 600)
     credential_rate_limiter.check(f"recover-account:{safe_fingerprint(request.username.strip().lower())}", 5, 600)
     user_id = recover_password(request.username, request.recovery_code, request.new_password)
     _clear_browser_session(response)
@@ -64,11 +63,10 @@ def recover_password_api(request: PasswordRecoveryRequest, http_request: Request
     return success_payload(message="密码已重置，恢复码已使用，全部设备已退出登录。请重新登录并生成新恢复码。")
 
 
-def _limit_auth(request: Request) -> None:
+def _limit_auth(client_host: str) -> None:
     settings = get_settings()
-    host = request.client.host if request.client else "local"
     auth_rate_limiter.check(
-        f"auth:{safe_fingerprint(host)}",
+        f"auth:{safe_fingerprint(client_host)}",
         settings.auth_requests_per_minute,
         settings.auth_window_seconds,
     )
@@ -81,8 +79,8 @@ def _set_browser_session(response: Response, token: str) -> None:
 
 
 @router.post("/register")
-def register_api(request: RegisterRequest, http_request: Request, response: Response) -> dict[str, object]:
-    _limit_auth(http_request)
+def register_api(request: RegisterRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+    _limit_auth(client_host)
     payload = register_user(request.username, request.password, request.display_name)
     _set_browser_session(response, str(payload["token"]))
     return success_payload(**payload)
@@ -96,16 +94,16 @@ def csrf_api(response: Response) -> dict[str, object]:
 
 
 @router.post("/login")
-def login_api(request: LoginRequest, http_request: Request, response: Response) -> dict[str, object]:
-    _limit_auth(http_request)
+def login_api(request: LoginRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+    _limit_auth(client_host)
     payload = login_user(request.username, request.password)
     _set_browser_session(response, str(payload["token"]))
     return success_payload(**payload)
 
 
 @router.post("/guest")
-def guest_login_api(request: Request, response: Response) -> dict[str, object]:
-    _limit_auth(request)
+def guest_login_api(response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+    _limit_auth(client_host)
     payload = guest_login()
     _set_browser_session(response, str(payload["token"]))
     return success_payload(**payload)
@@ -133,10 +131,10 @@ def logout_api(http_request: Request, response: Response, authorization: str | N
 
 @router.post("/upgrade-guest")
 def upgrade_guest_api(
-    request: GuestUpgradeRequest, http_request: Request, response: Response,
+    request: GuestUpgradeRequest, response: Response, client_host: str = Depends(get_client_host),
     user: dict = Depends(get_current_user),
 ) -> dict[str, object]:
-    _limit_auth(http_request)
+    _limit_auth(client_host)
     payload = upgrade_guest_user(user, request.username, request.password, request.display_name)
     _set_browser_session(response, str(payload["token"]))
     response.headers["Cache-Control"] = "no-store"
