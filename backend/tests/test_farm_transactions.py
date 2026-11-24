@@ -3,14 +3,14 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from backend.app import repositories as repo
+from backend.app import repositories as repo, repositories_plots, repositories_records, repositories_seasons
 from backend.app.api.deps import get_current_user
 from backend.app.api.routes.farm import router
 from backend.app.core.database import get_connection, init_db
@@ -105,7 +105,7 @@ class FarmTransactionTestCase(unittest.TestCase):
                 self.assertEqual(observer.execute("SELECT COUNT(*) FROM plots").fetchone()[0], 0)
                 self.assertEqual(observer.execute("SELECT COUNT(*) FROM plot_seasons").fetchone()[0], 0)
             return original(conn, *args)
-        with patch.object(repo, "get_connection", side_effect=traced) as connections, patch.object(repo, "_insert_season", side_effect=check_before_second_insert):
+        with patch.object(repositories_plots, "get_connection", side_effect=traced) as connections, patch.object(repositories_plots, "_insert_season", side_effect=check_before_second_insert):
             repo.create_plot_with_first_season(self.user_id, "原子地块", 2, "壤土", "井灌", "", "玉米", None)
         self.assertEqual(connections.call_count, 1)
         statements = [sql.strip().upper() for sql in events]
@@ -312,7 +312,11 @@ class FarmTransactionTestCase(unittest.TestCase):
                 return 200
             except HTTPException as exc:
                 return exc.status_code
-        with patch.object(repo, guard_name, side_effect=guarded), patch.object(repo, "get_connection", side_effect=connection):
+        guard_module = repositories_records if guard_name == "_resolve_record_season" else repositories_seasons
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(guard_module, guard_name, side_effect=guarded))
+            for module in (repositories_plots, repositories_records, repositories_seasons):
+                patches.enter_context(patch.object(module, "get_connection", side_effect=connection))
             with ThreadPoolExecutor(max_workers=2) as pool:
                 first = pool.submit(result, first_operation)
                 try:
