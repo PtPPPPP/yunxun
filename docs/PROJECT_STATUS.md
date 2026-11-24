@@ -24,7 +24,7 @@
 | 采收登记间隔期计算 | test_farm_regressions、test_ledger_editing | 同一地块相关登记记录取最晚日期，换茬不解除；只验证输入算术，不确认标签或合规 |
 | 地块和台账回收站 | test_trash、trash.spec.ts | 保留至主动最终删除，无自动清理；单独删除台账单独恢复；冲突不覆盖 |
 | 今日农活建议与建议历史 | test_decision_service、decision.spec.ts、current-acceptance.spec.ts | 现场条件由用户输入，本机规则计算，无实时天气服务或自动诊断 |
-| Schema 迁移及运维备份恢复 | test_database_migrations、test_backup、test_current_acceptance | 当前 12；9→12 保留业务数据；Schema 6 删除已移除 AI 会话；不自动降级 |
+| Schema 迁移及运维备份恢复 | test_database_migrations、test_backup、test_current_acceptance | 当前基线为 100；9→100 保留业务数据；Schema 6 删除已移除 AI 会话；不自动降级 |
 | 桌面和手机完整业务链路 | current-acceptance.spec.ts | 临时 SQLite + 本机 Chromium；UI 403 与断网为注入，真实权限另由后端验证 |
 
 ## 未实现、未验证和限制

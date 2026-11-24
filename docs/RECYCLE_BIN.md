@@ -33,7 +33,7 @@
 
 ## 实现和接口
 
-Schema 12 向 `plots`、`farm_records` 增加可空 `deleted_at` 和用户/删除状态索引，既有数据默认可见；不增加独立历史表，不复制业务记录，不改写历史硬删结果。迁移保留数据及原有单活跃茬次唯一索引，升级前仍应备份。
+当前基线 Schema 100 在 `plots`、`farm_records` 中保留可空 `deleted_at` 和用户/删除状态索引，既有数据默认可见；不增加独立历史表，不复制业务记录，不改写历史硬删结果。迁移保留数据及原有单活跃茬次唯一索引，升级前仍应备份。
 
 - 既有 `DELETE /api/plots/{id}` 和 `/api/farm-records/{id}` 保持路径，改为软删除。地块响应保留原 `deleted_records`、`deleted_tasks` 字段，表示本次影响的关联数量。
 - `GET /api/plots/{id}/delete-impact` 返回计数及确认版本，地块删除新增可选 `expected_revision`；旧客户端仍可删除，但删除语义也是可恢复的。
