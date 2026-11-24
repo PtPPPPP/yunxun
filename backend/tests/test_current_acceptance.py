@@ -31,8 +31,7 @@ class CurrentMigrationAcceptanceTestCase(unittest.TestCase):
         # Build the historical layout, rather than relabelling a v12 database as v9.
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("PRAGMA foreign_keys=ON")
-            for version in range(1, 10):
-                getattr(database, f"_apply_schema_v{version}")(conn)
+            conn.executescript((Path(__file__).parent / "fixtures/schema_v9.sql").read_text())
             conn.execute("PRAGMA user_version=9")
             for owner in ("a", "b"):
                 conn.execute("INSERT INTO users(id,username,password_hash,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
@@ -74,11 +73,11 @@ class CurrentMigrationAcceptanceTestCase(unittest.TestCase):
         self.assertFalse(response.json()["user"]["is_guest"])
         return client
 
-    def test_v9_to_v12_preserves_all_columns_links_isolation_and_recovery_accounting(self):
+    def test_v9_to_baseline_preserves_all_columns_links_isolation_and_recovery_accounting(self):
         database.init_db()
         self.assertEqual(self.snapshot(), self.original)
         with database.get_connection() as conn:
-            self.assertEqual(database.migrate_schema(conn), (12, []))
+            self.assertEqual(database.migrate_schema(conn), (database.SCHEMA_VERSION, []))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_plot_seasons_one_active'").fetchone())
@@ -120,9 +119,13 @@ class CurrentMigrationAcceptanceTestCase(unittest.TestCase):
         for table in ("users", "plots", "plot_seasons", "farm_records", "farm_tasks", "tool_records"):
             self.assertEqual(after[table], self.original[table])
 
-    def test_v12_ddl_failure_rolls_back_its_whole_step_and_retry_preserves_data(self):
+    def test_legacy_ddl_failure_rolls_back_its_whole_step_and_retry_preserves_data(self):
         with closing(sqlite3.connect(self.path)) as conn:
-            database._apply_schema_v10(conn)
+            for field in ("is_guest", "onboarding_skipped"):
+                conn.execute(f"ALTER TABLE users ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
+            for table in ("plots", "plot_seasons", "farm_records", "farm_tasks"):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE TABLE demo_data_state (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, loaded INTEGER NOT NULL DEFAULT 0)")
             conn.execute("ALTER TABLE users ADD COLUMN recovery_code_hash TEXT")
             conn.execute("PRAGMA user_version=11")
             conn.commit()
@@ -139,5 +142,5 @@ class CurrentMigrationAcceptanceTestCase(unittest.TestCase):
         database.init_db()
         self.assertEqual(self.snapshot(), self.original)
         with database.get_connection() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])

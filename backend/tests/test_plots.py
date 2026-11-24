@@ -142,7 +142,7 @@ class PlotMigrationTestCase(unittest.TestCase):
             record_columns = {row[1] for row in conn.execute("PRAGMA table_info(farm_records)")}
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
-        self.assertEqual(applied, ["8_harvest_yield_and_tasks", "9_plot_seasons", "10_onboarding_and_demo_origin", "11_account_recovery", "12_recoverable_deletion"])
+        self.assertEqual(applied, ["v2_legacy_cleanup"])
         self.assertEqual(version, SCHEMA_VERSION)
         self.assertTrue({"material", "safe_days", "yield_kg", "unit_price"} <= record_columns)
         self.assertIn("farm_tasks", tables)

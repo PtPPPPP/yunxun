@@ -23,7 +23,7 @@ def validate_database(path: Path) -> int:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     except sqlite3.Error as exc:
         raise ValueError("数据库文件无法打开或已经损坏。") from exc
-    if version > SCHEMA_VERSION:
+    if version not in range(13) and version != SCHEMA_VERSION:
         raise ValueError(f"数据库 Schema 版本 {version} 高于当前支持版本 {SCHEMA_VERSION}。")
     if not CORE_TABLES.issubset(tables):
         raise ValueError("数据库缺少必要数据表。")
