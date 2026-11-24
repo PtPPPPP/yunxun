@@ -55,19 +55,6 @@ function AppContent() {
     if (feature === activeFeature) return;
     requestLeave(() => { setActiveFeature(feature); setSidebarOpen(false); setError(""); });
   };
-  function resetWorkspace(reason: SessionResetReason) {
-    resetDecisionView();
-    setSidebarOpen(false);
-    setCompletedTask(null);
-    setQuickEntry(null);
-    if (reason !== "expired") setEconomicsFilters({ plot_id: "", season_id: "", year: "", data_scope: "real" });
-    if (reason === "login") {
-      setPlotRequest({ key: 0 });
-      setWorkspaceRevision(0);
-      setActiveFeature("home");
-    }
-    if (reason === "logout") setInfoPanel(null);
-  }
   const {
     health, bootLoading, user, logoutPending, logoutBusy, retryLogout,
     authMode, setAuthMode, authForm, setAuthForm, authBusy, handleAuthSubmit, handleGuestLogin,
@@ -83,6 +70,20 @@ function AppContent() {
     useDecisionWorkspace(plots.items, tasks.create, accountCurrent, setError);
   const { completedTask, setCompletedTask, setQuickEntry, openQuickRecord, openTaskRecord, handleToggleTask, dialog } =
     useLedgerDialog({ plots, tasks, seasons, error, setError, setNotice, setActiveFeature });
+  // 定义在两个 hook 之后以使用它们返回的 setter，仅在渲染后的会话回调中调用。
+  function resetWorkspace(reason: SessionResetReason) {
+    resetDecisionView();
+    setSidebarOpen(false);
+    setCompletedTask(null);
+    setQuickEntry(null);
+    if (reason !== "expired") setEconomicsFilters({ plot_id: "", season_id: "", year: "", data_scope: "real" });
+    if (reason === "login") {
+      setPlotRequest({ key: 0 });
+      setWorkspaceRevision(0);
+      setActiveFeature("home");
+    }
+    if (reason === "logout") setInfoPanel(null);
+  }
   const taskSummary = useMemo(() => {
     const today = todayIso();
     return {
