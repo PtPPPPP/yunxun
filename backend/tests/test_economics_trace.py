@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.api.deps import get_current_user
 from backend.app.api.routes.farm import router
-from backend.app.core.database import init_db
+from backend.app.core.database import get_connection, init_db
 from backend.app.core.exceptions import http_exception_handler, validation_exception_handler
 from backend.app.repositories import create_season, create_user, get_active_season, update_season
 from backend.tests.helpers import make_plot, make_settings
@@ -76,6 +77,32 @@ class EconomicsTraceTestCase(unittest.TestCase):
         self.record(kind="采收", cost=0, yield_kg=0, unit_price=2)
         self.record(kind="采收", cost=0, yield_kg=10, unit_price=0)
         self.record(kind="采收", cost=5, yield_kg=100, unit_price=2)
+
+    def test_year_choices_and_totals_share_a_snapshot_during_an_edit(self):
+        record = self.record(cost=18)
+        edits = []
+
+        def move_record_to_next_year(sql):
+            if sql.lstrip().startswith("SELECT DISTINCT CAST") and not edits:
+                with get_connection() as writer:
+                    writer.execute("UPDATE farm_records SET happened_on=? WHERE id=?",
+                                   ("2026-01-01", record["id"]))
+                edits.append(record["id"])
+
+        @contextmanager
+        def reader_connection():
+            with get_connection() as reader:
+                reader.set_trace_callback(move_record_to_next_year)
+                yield reader
+
+        with patch("backend.app.repositories_economics.get_connection", reader_connection):
+            before = self.summary(year=2025)
+        self.assertEqual(edits, [record["id"]])
+        self.assertEqual(before["plots"][0]["total_cost"], 18)
+        self.assertEqual(before["available_years"], [2025])
+        after = self.summary(year=2025)
+        self.assertEqual(after["plots"], [])
+        self.assertEqual(after["available_years"], [2026])
 
     def test_missing_values_are_counted_and_zero_is_complete(self):
         self.seed_missing_and_zero()
@@ -155,6 +182,33 @@ class EconomicsTraceTestCase(unittest.TestCase):
         by_range = self.trace(date_from="2026-01-01", date_to="2026-12-31", economics_scope="cost")
         self.assertEqual(by_year, by_range)
         self.assertEqual(sum(item["cost"] for item in by_range), self.row(year=2026)["total_cost"])
+
+    def test_real_costs_on_demo_season_follow_record_year_and_source(self):
+        # 同一演示茬次上既有样本费用，也有农户后来补录的实际费用。
+        sample = self.record(happened_on="2025-12-31", cost=900)
+        with get_connection() as conn:
+            conn.execute("UPDATE plot_seasons SET is_demo=1 WHERE id=?", (self.first["id"],))
+            conn.execute("UPDATE farm_records SET is_demo=1 WHERE id=?", (sample["id"],))
+        self.record(happened_on="2026-01-01", cost=35)
+        filters = {"plot_id": self.plot["id"], "season_id": self.first["id"]}
+
+        real = self.summary(**filters, data_scope="real", year=2026)
+        self.assertEqual(real["available_years"], [2026])
+        self.assertEqual([(r["season_id"], r["total_cost"]) for r in real["plots"]], [(self.first["id"], 35)])
+        self.assertEqual(self.summary(**filters, data_scope="real", year=2025)["plots"], [])
+        demo = self.summary(**filters, data_scope="demo", year=2026)
+        self.assertEqual(demo["available_years"], [2025])
+        self.assertEqual([(r["record_count"], r["missing_cost_count"]) for r in demo["plots"]], [(0, 0)])
+        self.assertEqual(self.row(data_scope="demo", year=2025)["total_cost"], 900)
+
+    def test_plot_filter_keeps_years_from_other_visible_plots(self):
+        other_plot = make_plot(self.user_id, name="西田", started_on="2022-01-01")
+        self.record(plot_id=other_plot["id"], season_id=None, happened_on="2022-08-01", cost=40)
+        self.record(cost=10)
+        result = self.summary(plot_id=self.plot["id"], year=2022)
+        self.assertEqual(result["available_years"], [2025, 2022])
+        self.assertEqual(result["plots"], [])
+        self.assertEqual(self.summary(plot_id=self.plot["id"], season_id="unassigned")["plots"], [])
 
     def test_unassigned_records_stay_separate_and_are_traceable(self):
         self.record(cost=10)

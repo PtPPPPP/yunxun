@@ -27,7 +27,10 @@ def manage_credentials(user: dict, current_password: str, *, new_password: str |
         if not current or current["is_guest"]:
             raise HTTPException(403, "请先将访客保存为正式账号，再管理密码。")
         # 拒绝认证后被其他请求改密的旧身份快照。
-        if not secrets.compare_digest(current["password_hash"], user["password_hash"]) or not verify_password(current_password, current["password_hash"]):
+        if (
+            not secrets.compare_digest(current["password_hash"], user["password_hash"])
+            or not verify_password(current_password, current["password_hash"])
+        ):
             raise HTTPException(400, "原密码不正确，或登录状态已变化，请重新登录后重试。")
         if new_password is not None:
             if current_password == new_password:

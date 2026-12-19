@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.app import repositories_trash as trash
@@ -12,11 +14,13 @@ from backend.app.repositories_onboarding import (
     set_onboarding_skipped,
 )
 from backend.app.schemas import (
+    EconomicsFilters,
     FarmRecordCreateRequest,
+    FarmRecordFilters,
+    FarmRecordPage,
     FarmRecordSubmissionRequest,
     FarmTaskCreateRequest,
     FarmTaskUpdateRequest,
-    IsoDate,
     OnboardingUpdateRequest,
     PlotCreateRequest,
     PlotUpdateRequest,
@@ -84,6 +88,13 @@ def normalize_record_kind(kind: str) -> str:
     return normalized
 
 
+def record_filters(filters: FarmRecordFilters) -> dict:
+    values = filters.model_dump(exclude={"limit", "cursor"})
+    if filters.kind is not None:
+        values["kind"] = normalize_record_kind(filters.kind)
+    return values
+
+
 def record_write_values(request: FarmRecordCreateRequest) -> dict:
     return {**request.model_dump(exclude={"submission_id"}), "kind": normalize_record_kind(request.kind),
             "auto_select_season": "season_id" not in request.model_fields_set}
@@ -100,17 +111,7 @@ def create_plot_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    plot = create_user_plot(
-        user_id=user["id"],
-        client_host=client_host,
-        name=request.name,
-        area_mu=request.area_mu,
-        soil_type=request.soil_type,
-        irrigation=request.irrigation,
-        crop=request.crop,
-        planted_on=request.planted_on,
-        notes=request.notes,
-    )
+    plot = create_user_plot(user["id"], client_host, **request.model_dump())
     return success_payload(plot=plot)
 
 
@@ -121,18 +122,7 @@ def update_plot_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    plot = update_user_plot(
-        plot_id=plot_id,
-        user_id=user["id"],
-        client_host=client_host,
-        name=request.name,
-        area_mu=request.area_mu,
-        soil_type=request.soil_type,
-        irrigation=request.irrigation,
-        crop=request.crop,
-        planted_on=request.planted_on,
-        notes=request.notes,
-    )
+    plot = update_user_plot(plot_id, user["id"], client_host, **request.model_dump())
     return success_payload(plot=plot)
 
 
@@ -174,7 +164,9 @@ def trash_restore_api(kind: str, entity_id: str, user: dict = Depends(get_curren
 
 @router.delete("/trash/{kind}/{entity_id}")
 def trash_purge_api(kind: str, entity_id: str, confirm: bool = False,
-    expected_revision: str = Query(..., min_length=1, max_length=128), user: dict = Depends(get_current_user)) -> dict:
+    expected_revision: str = Query(..., min_length=1, max_length=128),
+    user: dict = Depends(get_current_user),
+) -> dict:
     if kind not in {"plots", "records"}:
         raise HTTPException(404, "回收站类型不存在。")
     if not confirm:
@@ -186,34 +178,15 @@ def trash_purge_api(kind: str, entity_id: str, confirm: bool = False,
 
 @router.get("/farm-records")
 def list_farm_records_api(
-    plot_id: str | None = Query(default=None, max_length=64, description="按地块筛选。"),
-    kind: str | None = Query(default=None, max_length=16, description="按作业类型筛选。"),
-    date_from: IsoDate | None = None,
-    date_to: IsoDate | None = None,
-    season_id: str | None = Query(default=None, max_length=64, description="茬次 ID；unassigned 表示未归茬。"),
-    economics_scope: str = Query(default="all", max_length=32, description="收支或待补录明细类型。"),
-    data_scope: str = Query(default="all", max_length=16, description="all、real 或 demo，按记录来源筛选。"),
-    year: int | None = Query(default=None, ge=1, le=9999, description="按作业日期所属年份筛选。"),
-    limit: int = Query(default=20, ge=1, le=100, description="每页数量。"),
-    cursor: str | None = Query(default=None, max_length=512, description="分页游标。"),
+    filters: Annotated[FarmRecordPage, Query()],
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
     try:
-        parsed_cursor = decode_cursor(cursor) if cursor else None
+        parsed_cursor = decode_cursor(filters.cursor) if filters.cursor else None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     records, has_more = list_user_farm_records(
-        user["id"],
-        plot_id=plot_id,
-        limit=limit,
-        cursor=parsed_cursor,
-        kind=normalize_record_kind(kind) if kind is not None else None,
-        date_from=date_from,
-        date_to=date_to,
-        season_id=season_id,
-        economics_scope=economics_scope,
-        data_scope=data_scope,
-        year=year,
+        user["id"], limit=filters.limit, cursor=parsed_cursor, **record_filters(filters)
     )
     next_cursor = None
     if has_more and records:
@@ -238,29 +211,18 @@ def create_farm_record_api(
 
 @router.get("/farm-records/export.csv")
 def farm_records_csv_api(
-    plot_id: str | None = Query(default=None, max_length=64),
-    kind: str | None = Query(default=None, max_length=16),
-    date_from: IsoDate | None = None, date_to: IsoDate | None = None,
-    season_id: str | None = Query(default=None, max_length=64),
-    economics_scope: str = Query(default="all", max_length=32),
-    data_scope: str = Query(default="all", max_length=16),
-    year: int | None = Query(default=None, ge=1, le=9999),
+    filters: Annotated[FarmRecordFilters, Query()],
     user: dict = Depends(get_current_user),
 ) -> Response:
-    return export_user_records(user["id"], plot_id=plot_id,
-        kind=normalize_record_kind(kind) if kind is not None else None, date_from=date_from, date_to=date_to,
-        season_id=season_id, economics_scope=economics_scope, data_scope=data_scope, year=year)
+    return export_user_records(user["id"], **record_filters(filters))
 
 
 @router.get("/farm-records/economics/export.csv")
 def farm_economics_csv_api(
-    plot_id: str | None = Query(default=None, max_length=64),
-    season_id: str | None = Query(default=None, max_length=64),
-    year: int | None = Query(default=None, ge=1, le=9999),
-    data_scope: str = Query(default="all", max_length=16),
+    filters: Annotated[EconomicsFilters, Query()],
     user: dict = Depends(get_current_user),
 ) -> Response:
-    return export_user_economics(user["id"], plot_id=plot_id, season_id=season_id, year=year, data_scope=data_scope)
+    return export_user_economics(user["id"], **filters.model_dump())
 
 
 @router.patch("/farm-records/{record_id}")
@@ -270,7 +232,7 @@ def update_farm_record_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    """与新增共用完整表单，整体替换业务字段；省略 season_id 时重新按日期匹配。"""
+    """按整张表单更新。省略 season_id 会按作业日重新选茬，传 null 表示未归茬。"""
     record = update_user_farm_record(record_id, user["id"], client_host, **record_write_values(request))
     return success_payload(record=record)
 
@@ -294,22 +256,15 @@ def farm_records_stats_api(
 
 @router.get("/farm-records/economics")
 def farm_records_economics_api(
-    plot_id: str | None = Query(default=None, max_length=64),
-    season_id: str | None = Query(default=None, max_length=64),
-    year: int | None = Query(default=None, ge=1, le=9999, description="按作业日期所属年份筛选；不筛选茬次开始年份。"),
-    data_scope: str = Query(default="all", max_length=16),
+    filters: Annotated[EconomicsFilters, Query()],
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    return success_payload(**summarize_user_farm_economics(user["id"], plot_id=plot_id, season_id=season_id, year=year, data_scope=data_scope))
+    return success_payload(**summarize_user_farm_economics(user["id"], **filters.model_dump()))
 
 
 @router.get("/farm-tasks")
 def list_farm_tasks_api(user: dict[str, str] = Depends(get_current_user)) -> dict[str, object]:
-    """一次返回未完成待办与最近完成的若干条。
-
-    待办量级很小（未完成通常几十条），所以不做游标分页；已完成的历史
-    只回最近一批，避免为了一个计数把所有历史都传出来。
-    """
+    """返回全部未完成待办和最近完成的 20 项。"""
     return success_payload(**list_user_farm_tasks(user["id"]))
 
 
@@ -319,14 +274,7 @@ def create_farm_task_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    task = create_user_farm_task(
-        user_id=user["id"],
-        client_host=client_host,
-        plot_id=request.plot_id,
-        title=request.title,
-        due_on=request.due_on,
-        notes=request.notes,
-    )
+    task = create_user_farm_task(user["id"], client_host, **request.model_dump())
     return success_payload(task=task)
 
 
@@ -337,16 +285,7 @@ def update_farm_task_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    task = update_user_farm_task(
-        task_id=task_id,
-        user_id=user["id"],
-        client_host=client_host,
-        plot_id=request.plot_id,
-        title=request.title,
-        due_on=request.due_on,
-        notes=request.notes,
-        done=request.done,
-    )
+    task = update_user_farm_task(task_id, user["id"], client_host, **request.model_dump())
     return success_payload(task=task)
 
 
@@ -374,14 +313,7 @@ def create_season_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    season = create_user_season(
-        user_id=user["id"],
-        client_host=client_host,
-        plot_id=request.plot_id,
-        crop=request.crop,
-        started_on=request.started_on,
-        notes=request.notes,
-    )
+    season = create_user_season(user["id"], client_host, **request.model_dump())
     return success_payload(season=season)
 
 
@@ -392,15 +324,7 @@ def update_season_api(
     client_host: str = Depends(get_client_host),
     user: dict[str, str] = Depends(get_current_user),
 ) -> dict[str, object]:
-    season = update_user_season(
-        season_id=season_id,
-        user_id=user["id"],
-        client_host=client_host,
-        crop=request.crop,
-        started_on=request.started_on,
-        ended_on=request.ended_on,
-        notes=request.notes,
-    )
+    season = update_user_season(season_id, user["id"], client_host, **request.model_dump())
     return success_payload(season=season)
 
 

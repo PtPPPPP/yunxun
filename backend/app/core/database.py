@@ -12,6 +12,7 @@ from backend.app.core import schema_legacy
 
 logger = logging.getLogger("yunxun.backend.database")
 SCHEMA_VERSION = 100
+LAST_LEGACY_SCHEMA = 12
 
 
 def get_db_path() -> Path:
@@ -141,13 +142,17 @@ TABLES = (
 
 INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_auth_tokens_expires_at ON auth_tokens(expires_at)",
-    "CREATE INDEX IF NOT EXISTS idx_tool_records_user_kind_created ON tool_records(user_id, kind, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_tool_records_user_kind_created "
+    "ON tool_records(user_id, kind, created_at DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_plots_user_updated ON plots(user_id, updated_at DESC, id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_farm_records_user_plot_date ON farm_records(user_id, plot_id, happened_on DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_farm_records_user_plot_date "
+    "ON farm_records(user_id, plot_id, happened_on DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_farm_tasks_user_due ON farm_tasks(user_id, done_at, due_on, id)",
-    "CREATE INDEX IF NOT EXISTS idx_plot_seasons_user_plot_started ON plot_seasons(user_id, plot_id, started_on DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_plot_seasons_user_plot_started "
+    "ON plot_seasons(user_id, plot_id, started_on DESC, id DESC)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_plot_seasons_one_active ON plot_seasons(plot_id) WHERE ended_on IS NULL",
-    "CREATE INDEX IF NOT EXISTS idx_farm_records_season_created ON farm_records(season_id, happened_on DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_farm_records_season_created "
+    "ON farm_records(season_id, happened_on DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_plots_user_deleted ON plots(user_id, deleted_at)",
     "CREATE INDEX IF NOT EXISTS idx_farm_records_user_deleted ON farm_records(user_id, deleted_at)",
 )
@@ -157,26 +162,28 @@ def migrate_schema(conn: sqlite3.Connection) -> tuple[int, list[str]]:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in range(13) and version != SCHEMA_VERSION:
+        if version != SCHEMA_VERSION and not 0 <= version <= LAST_LEGACY_SCHEMA:
             raise sqlite3.DatabaseError(
-                f"数据库 Schema 版本 {version} 高于当前代码支持的 {SCHEMA_VERSION}。"
+                f"不支持数据库 Schema 版本 {version}。可读取的版本为 0–{LAST_LEGACY_SCHEMA} 和 {SCHEMA_VERSION}。"
             )
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
         )}
-        if (version == SCHEMA_VERSION and "farm_tasks" in tables
-                and conn.execute("SELECT 1 FROM pragma_table_info('plot_seasons') WHERE name='is_demo'").fetchone()
-                and conn.execute("SELECT 1 FROM pragma_table_info('farm_records') WHERE name='deleted_at'").fetchone()):
+        if version == SCHEMA_VERSION and schema_legacy.has_current_markers(conn, tables):
             return version, []
+
         if tables:
             schema_legacy.upgrade(conn, tables, TABLES)
+            applied = "v2_legacy_cleanup"
         else:
             for statement in TABLES:
                 conn.execute(statement)
+            applied = "v1_baseline"
+
         for statement in INDEXES:
             conn.execute(statement)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    return version, ["v2_legacy_cleanup" if tables else "v1_baseline"]
+    return version, [applied]
 
 
 def init_db() -> None:

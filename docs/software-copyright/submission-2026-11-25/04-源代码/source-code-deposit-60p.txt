@@ -1,0 +1,3161 @@
+云寻智慧农业工作台软件 1.0.0    第 1 页 / 共 60 页
+# backend/app/repositories_records.py
+import sqlite3
+import uuid
+from datetime import date
+from datetime import timedelta
+from typing import Any
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.errors import conflict
+from backend.app.core.errors import not_found
+from backend.app.core.time import now_iso
+from backend.app.repositories_users import _fetchone
+from backend.app.repositories_seasons import _check_plot_reference
+def add_days(iso_date: str | None, days: int | None) -> str | None:
+    """在农事日期上加天数；任一参数缺失或日期格式异常时返回 None。"""
+    if not iso_date or days is None:
+        return None
+    try:
+        base = date.fromisoformat(iso_date)
+    except ValueError:
+        return None
+    return (base + timedelta(days=days)).isoformat()
+FARM_RECORD_SELECT = """
+    SELECT r.*, COALESCE(p.name, '') AS plot_name, COALESCE(s.crop, '') AS season_crop
+    FROM farm_records r
+    LEFT JOIN plots p ON p.id = r.plot_id AND p.user_id=r.user_id
+    LEFT JOIN plot_seasons s ON s.id = r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id
+"""
+def public_farm_record(record: dict[str, Any]) -> dict[str, Any]:
+    raw_cost = record["cost"]
+    raw_yield = record["yield_kg"]
+    raw_price = record["unit_price"]
+    raw_safe_days = record["safe_days"]
+    return {
+        "is_demo": bool(record.get("is_demo", False)),
+        "id": record["id"],
+        "plot_id": record["plot_id"],
+        "plot_name": record["plot_name"],
+        "kind": record["kind"],
+        "happened_on": record["happened_on"],
+        "crop": record["crop"],
+        "season_id": record["season_id"],
+        "season_crop": record["season_crop"],
+        "material": record["material"],
+        "detail": record["detail"],
+        "quantity": record["quantity"],
+        "cost": None if raw_cost is None else float(raw_cost),
+        "safe_days": None if raw_safe_days is None else int(raw_safe_days),
+        # 最早安全采收日由施药日加安全间隔期推导，不冗余落库。
+        "earliest_harvest_on": add_days(record["happened_on"], int(raw_safe_days))
+        if record["kind"] == "打药" and raw_safe_days is not None else None,
+
+云寻智慧农业工作台软件 1.0.0    第 2 页 / 共 60 页
+        "yield_kg": None if raw_yield is None else float(raw_yield),
+        "unit_price": None if raw_price is None else float(raw_price),
+        "created_at": record["created_at"],
+    }
+def _resolve_record_season(
+    conn: sqlite3.Connection, user_id: str, plot_id: str, season_id: str | None,
+    happened_on: str, auto_select_season: bool,
+) -> sqlite3.Row | None:
+    """在台账写事务内选茬，避免并发改期后写入越界日期。"""
+    _check_plot_reference(conn, user_id, plot_id)
+    if season_id is not None:
+        season = conn.execute(
+            "SELECT * FROM plot_seasons WHERE id = ? AND plot_id = ? AND user_id = ?",
+            (season_id, plot_id, user_id),
+        ).fetchone()
+        if season is None:
+            raise conflict("关联茬次已变化，请刷新后重新选择。")
+        if ((season["started_on"] and happened_on < season["started_on"])
+                or (season["ended_on"] and happened_on > season["ended_on"])):
+            raise HTTPException(status_code=422, detail="作业日期不在所选茬次的起止日期内。")
+        return season
+    if not auto_select_season:
+        return None
+    # 补录按作业日归茬。命中第二条时就需要农户选择。
+    matches = conn.execute(
+        """SELECT * FROM plot_seasons
+           WHERE user_id = ? AND plot_id = ?
+             AND (started_on IS NULL OR started_on <= ?)
+             AND (ended_on IS NULL OR ended_on >= ?)
+           LIMIT 2""",
+        (user_id, plot_id, happened_on, happened_on),
+    ).fetchall()
+    if not matches:
+        return None
+    if len(matches) > 1 or not matches[0]["started_on"]:
+        raise HTTPException(status_code=422, detail="无法按日期唯一确定茬次，请选择具体茬次或明确选择未归茬。")
+    return matches[0]
+def _record_season_and_crop(
+    conn: sqlite3.Connection, user_id: str, plot_id: str, *,
+    happened_on: str, season_id: str | None, auto_select_season: bool, crop: str,
+) -> tuple[str | None, str]:
+    season = _resolve_record_season(conn, user_id, plot_id, season_id, happened_on, auto_select_season)
+    if season is None:
+        return None, crop or ""
+    return season["id"], crop or season["crop"]
+def create_farm_record(
+    user_id: str,
+    plot_id: str,
+    kind: str,
+    happened_on: str,
+    crop: str,
+
+云寻智慧农业工作台软件 1.0.0    第 3 页 / 共 60 页
+    detail: str,
+    quantity: str,
+    cost: float | None,
+    material: str = "",
+    safe_days: int | None = None,
+    yield_kg: float | None = None,
+    unit_price: float | None = None,
+    season_id: str | None = None,
+    record_id: str | None = None,
+    auto_select_season: bool = False,
+) -> dict[str, Any]:
+    record_id = record_id or uuid.uuid4().hex
+    created_at = now_iso()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        season_id, crop = _record_season_and_crop(
+            conn, user_id, plot_id, happened_on=happened_on, season_id=season_id,
+            auto_select_season=auto_select_season, crop=crop,
+        )
+        conn.execute(
+            """
+            INSERT INTO farm_records
+                (id, user_id, plot_id, kind, happened_on, crop, material, detail, quantity,
+                 cost, safe_days, yield_kg, unit_price, season_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                record_id, user_id, plot_id, kind, happened_on, crop, material, detail, quantity,
+                cost, safe_days, yield_kg, unit_price, season_id, created_at,
+            ),
+        )
+        row = conn.execute(FARM_RECORD_SELECT + " WHERE r.id = ?", (record_id,)).fetchone()
+        if row["deleted_at"] is not None:
+            raise conflict("该次提交的台账已在回收站，请恢复已有台账，不要重复记账。")
+        expected = dict(user_id=user_id, plot_id=plot_id, season_id=season_id, kind=kind,
+                        happened_on=happened_on, crop=crop, detail=detail, quantity=quantity,
+                        cost=cost, material=material, safe_days=safe_days, yield_kg=yield_kg, unit_price=unit_price)
+        if any(row[key] != value for key, value in expected.items()):
+            raise conflict("该次提交已保存且内容不同，请刷新台账后编辑已有记录。")
+    return public_farm_record(dict(row))
+RECORD_VISIBLE = (
+    "r.deleted_at IS NULL AND EXISTS ("
+    "SELECT 1 FROM plots p WHERE p.id=r.plot_id "
+    "AND p.user_id=r.user_id AND p.deleted_at IS NULL)"
+)
+def get_farm_record(record_id: str) -> dict[str, Any] | None:
+    return _fetchone(FARM_RECORD_SELECT + " WHERE r.id = ? AND " + RECORD_VISIBLE, (record_id,))
+def update_farm_record(record_id: str, user_id: str, **values: Any) -> dict[str, Any]:
+    """一次更新全部业务字段，保留记录 ID、用户和创建时间。"""
+
+云寻智慧农业工作台软件 1.0.0    第 4 页 / 共 60 页
+    columns = ("plot_id", "season_id", "kind", "happened_on", "crop", "detail", "quantity",
+               "cost", "material", "safe_days", "yield_kg", "unit_price")
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        values["season_id"], values["crop"] = _record_season_and_crop(
+            conn, user_id, values["plot_id"], happened_on=values["happened_on"],
+            season_id=values["season_id"], auto_select_season=values.get("auto_select_season", False),
+            crop=values["crop"],
+        )
+        try:
+            result = conn.execute(
+                "UPDATE farm_records SET " + ", ".join(f"{column} = ?" for column in columns)
+                + " WHERE id = ? AND user_id = ? AND deleted_at IS NULL "
+                + "AND EXISTS (SELECT 1 FROM plots p WHERE p.id=farm_records.plot_id AND p.deleted_at IS NULL)",
+                tuple(values[column] for column in columns) + (record_id, user_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+                raise conflict("关联地块或茬次已变化，请刷新后重新选择。") from exc
+            raise
+        if result.rowcount == 0:
+            raise not_found("农事记录不存在或已被删除。")
+        row = conn.execute(FARM_RECORD_SELECT + " WHERE r.id = ?", (record_id,)).fetchone()
+    return public_farm_record(dict(row))
+ECONOMICS_SCOPES = {
+    "all": "",
+    "cost": "r.cost IS NOT NULL",
+    "revenue": "r.kind = '采收' AND r.yield_kg IS NOT NULL AND r.unit_price IS NOT NULL",
+    "missing_cost": "r.cost IS NULL",
+    "incomplete_harvest": "r.kind = '采收' AND (r.yield_kg IS NULL OR r.unit_price IS NULL)",
+}
+def _farm_record_conditions(
+    user_id: str, *, plot_id: str | None = None, season_id: str | None = None,
+    kind: str | None = None, date_from: str | None = None, date_to: str | None = None,
+    year: int | None = None, economics_scope: str = "all", data_scope: str = "all",
+) -> tuple[list[str], list[Any]]:
+    """统计与追溯台账共用同一组筛选条件；年度按作业日期划分。"""
+    conditions = ["r.user_id = ?", RECORD_VISIBLE]
+    params: list[Any] = [user_id]
+    if data_scope != "all":
+        conditions.append("r.is_demo = ?")
+        params.append(int(data_scope == "demo"))
+    for column, operator, value in (("plot_id", "=", plot_id), ("kind", "=", kind),
+                                    ("happened_on", ">=", date_from), ("happened_on", "<=", date_to)):
+        if value:
+            conditions.append(f"r.{column} {operator} ?")
+            params.append(value)
+    if season_id == "unassigned":
+        conditions.append("r.season_id IS NULL")
+    elif season_id:
+
+云寻智慧农业工作台软件 1.0.0    第 5 页 / 共 60 页
+        conditions.append("r.season_id = ?")
+        params.append(season_id)
+    if year is not None:
+        conditions.append("r.happened_on BETWEEN ? AND ?")
+        params.extend([f"{year:04d}-01-01", f"{year:04d}-12-31"])
+    scope_condition = ECONOMICS_SCOPES[economics_scope]
+    if scope_condition:
+        conditions.append(f"({scope_condition})")
+    return conditions, params
+def list_farm_records_page(
+    user_id: str,
+    *,
+    plot_id: str | None = None,
+    limit: int = 20,
+    cursor: tuple[str, str] | None = None,
+    kind: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    season_id: str | None = None,
+    economics_scope: str = "all",
+    year: int | None = None,
+    data_scope: str = "all",
+) -> tuple[list[dict[str, Any]], bool]:
+    """按作业日期倒序翻页；游标复用 (happened_on, id)。"""
+    conditions, params = _farm_record_conditions(
+        user_id, plot_id=plot_id, kind=kind, date_from=date_from, date_to=date_to,
+        season_id=season_id, economics_scope=economics_scope, year=year, data_scope=data_scope,
+    )
+    if cursor:
+        conditions.append("(r.happened_on < ? OR (r.happened_on = ? AND r.id < ?))")
+        params.extend([cursor[0], cursor[0], cursor[1]])
+    params.append(limit + 1)
+    with get_connection() as conn:
+        rows = conn.execute(
+            FARM_RECORD_SELECT + " WHERE " + " AND ".join(conditions)
+            + " ORDER BY r.happened_on DESC, r.id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+    has_more = len(rows) > limit
+    return [public_farm_record(dict(row)) for row in rows[:limit]], has_more
+def delete_farm_record(record_id: str, user_id: str | None = None) -> None:
+    from backend.app.repositories_trash import trash_record
+    trash_record(record_id, user_id)
+def export_farm_records(user_id: str, **filters: Any) -> list[dict[str, Any]]:
+    """单次读取全部匹配数据，不带分页；关联信息也必须属于本人及该地块。"""
+    conditions, params = _farm_record_conditions(user_id, **filters)
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT r.*, p.name AS plot_name, s.crop AS season_crop,
+                   s.started_on AS season_started_on, s.ended_on AS season_ended_on
+
+云寻智慧农业工作台软件 1.0.0    第 6 页 / 共 60 页
+            FROM farm_records r
+            JOIN plots p ON p.id=r.plot_id AND p.user_id=r.user_id
+            LEFT JOIN plot_seasons s ON s.id=r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id
+            WHERE """ + " AND ".join(conditions)
+            + " ORDER BY r.happened_on DESC, r.id DESC", tuple(params)).fetchall()
+    return [dict(row) for row in rows]
+def count_farm_records(user_id: str) -> int:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM farm_records r WHERE r.user_id = ? AND " + RECORD_VISIBLE,
+            (user_id,),
+        ).fetchone()
+    return int(row["total"]) if row else 0
+# backend/app/repositories_trash.py
+"""两类业务对象的回收站；地块子项继承父项可见性，不复制历史快照。"""
+import hashlib
+import json
+import sqlite3
+from backend.app.core.database import get_connection
+from backend.app.core.errors import conflict, not_found
+from backend.app.core.time import now_utc
+def _owned(conn, table, entity_id, user_id):
+    row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (entity_id,)).fetchone()
+    if not row or (user_id is not None and row["user_id"] != user_id):
+        raise not_found("资料不存在或已最终删除。")
+    return row
+def _impact(conn, plot):
+    def child_states(table, columns):
+        cursor = conn.execute(
+            f"SELECT {columns} FROM {table} WHERE plot_id=? AND user_id=? ORDER BY id",
+            (plot["id"], plot["user_id"]),
+        )
+        return [tuple(row) for row in cursor]
+    seasons = child_states("plot_seasons", "id, updated_at")
+    records = child_states("farm_records", "id, deleted_at")
+    tasks = child_states("farm_tasks", "id, done_at")
+    # 确认页带回的是这组有序数据的摘要；同样的条数也可能对应不同的资料。
+    state = [plot["id"], plot["deleted_at"], plot["updated_at"], seasons, records, tasks]
+    return {
+        "season_count": len(seasons),
+        "record_count": len(records),
+        "trashed_record_count": sum(deleted_at is not None for _, deleted_at in records),
+        "task_count": len(tasks),
+        "open_task_count": sum(done_at is None for _, done_at in tasks),
+        "revision": hashlib.sha256(json.dumps(state, ensure_ascii=True).encode()).hexdigest(),
+    }
+def _check_revision(expected, actual):
+    if expected != actual:
+        raise conflict("资料或关联数量已变化，请刷新后重新核对删除范围。")
+def _record_revision(record):
+
+云寻智慧农业工作台软件 1.0.0    第 7 页 / 共 60 页
+    return hashlib.sha256(f"{record['id']}:{record['deleted_at']}".encode()).hexdigest()
+def _check_plot_links(conn, plot):
+    for table in ("plot_seasons", "farm_records", "farm_tasks"):
+        if conn.execute(
+            f"SELECT 1 FROM {table} WHERE plot_id=? AND user_id<>? LIMIT 1",
+            (plot["id"], plot["user_id"]),
+        ).fetchone():
+            raise conflict("地块关联资料的归属异常，未修改数据，请联系部署者核对。")
+    if conn.execute("""SELECT 1 FROM farm_records r JOIN plot_seasons s ON s.id=r.season_id
+        WHERE s.plot_id=? AND (r.plot_id<>s.plot_id OR r.user_id<>s.user_id) LIMIT 1""", (plot["id"],)).fetchone():
+        raise conflict("茬次存在范围外的台账关联，未修改数据，请联系部署者核对。")
+def plot_delete_impact(plot_id: str, user_id: str) -> dict:
+    with get_connection() as conn:
+        conn.execute("BEGIN")
+        plot = _owned(conn, "plots", plot_id, user_id)
+        if plot["deleted_at"] is not None:
+            raise not_found("地块已在回收站，请到回收站查看。")
+        return _impact(conn, plot)
+def trash_plot(plot_id: str, user_id: str | None, expected_revision: str | None = None) -> dict:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plot = _owned(conn, "plots", plot_id, user_id)
+        if plot["deleted_at"] is not None:
+            raise not_found("地块已移入回收站。")
+        _check_plot_links(conn, plot)
+        impact = _impact(conn, plot)
+        if expected_revision is not None:
+            _check_revision(expected_revision, impact["revision"])
+        conn.execute(
+            "UPDATE plots SET deleted_at=? WHERE id=?",
+            (now_utc().isoformat(timespec="microseconds"), plot_id),
+        )
+    return impact
+def trash_record(record_id: str, user_id: str | None) -> None:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = _owned(conn, "farm_records", record_id, user_id)
+        plot = _owned(conn, "plots", record["plot_id"], record["user_id"])
+        if record["deleted_at"] is not None or plot["deleted_at"] is not None:
+            raise not_found("台账或所属地块已移入回收站。")
+        conn.execute(
+            "UPDATE farm_records SET deleted_at=? WHERE id=?",
+            (now_utc().isoformat(timespec="microseconds"), record_id),
+        )
+def list_trash(user_id: str) -> dict:
+    with get_connection() as conn:
+        conn.execute("BEGIN")
+        plots = conn.execute(
+            "SELECT * FROM plots WHERE user_id=? AND deleted_at IS NOT NULL "
+            "ORDER BY deleted_at DESC,id DESC",
+
+云寻智慧农业工作台软件 1.0.0    第 8 页 / 共 60 页
+            (user_id,),
+        ).fetchall()
+        records = conn.execute("""SELECT r.*,p.name AS plot_name,p.deleted_at AS parent_deleted_at
+            FROM farm_records r JOIN plots p ON p.id=r.plot_id AND p.user_id=r.user_id
+            WHERE r.user_id=? AND r.deleted_at IS NOT NULL
+              ORDER BY r.deleted_at DESC,r.id DESC""", (user_id,)).fetchall()
+        return {
+            "plots": [
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "is_demo": bool(row["is_demo"]),
+                    "deleted_at": row["deleted_at"],
+                    **_impact(conn, row),
+                }
+                for row in plots
+            ],
+            "records": [
+                {
+                    key: row[key]
+                    for key in (
+                        "id", "plot_id", "plot_name", "kind", "happened_on",
+                        "deleted_at", "parent_deleted_at",
+                    )
+                }
+                | {"is_demo": bool(row["is_demo"]), "revision": _record_revision(row)}
+                for row in records
+            ],
+            "retention": "保留至你主动最终删除；当前没有自动清理。",
+        }
+def _check_plot_restore(conn, plot):
+    _check_plot_links(conn, plot)
+    # 单独删除的台账仍留在回收站，等恢复台账时再核对它的茬次。
+    missing_season = conn.execute(
+        """SELECT 1 FROM farm_records r
+           WHERE r.plot_id=? AND r.deleted_at IS NULL AND r.season_id IS NOT NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM plot_seasons s
+                 WHERE s.id=r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id
+             )
+           LIMIT 1""",
+        (plot["id"],),
+    ).fetchone()
+    if missing_season:
+        raise conflict("台账茬次关联异常，未恢复数据，请联系部署者核对。")
+    active_count = conn.execute(
+        "SELECT COUNT(*) FROM plot_seasons WHERE plot_id=? AND ended_on IS NULL",
+        (plot["id"],),
+    ).fetchone()[0]
+    if active_count > 1:
+
+云寻智慧农业工作台软件 1.0.0    第 9 页 / 共 60 页
+        raise conflict("检测到多个进行中茬次，未恢复或覆盖数据；请联系部署者核对后再试。")
+def restore_plot(plot_id: str, user_id: str) -> bool:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plot = _owned(conn, "plots", plot_id, user_id)
+        if plot["deleted_at"] is None:
+            return False
+        _check_plot_restore(conn, plot)
+        try:
+            conn.execute("UPDATE plots SET deleted_at=NULL WHERE id=?", (plot_id,))
+        except sqlite3.IntegrityError as exc:
+            raise conflict("恢复遇到数据约束冲突，未覆盖现有资料，请核对后重试。") from exc
+    return True
+def _check_record_restore_season(conn, record):
+    if not record["season_id"]:
+        return
+    season = conn.execute(
+        """SELECT started_on, ended_on FROM plot_seasons
+           WHERE id=? AND plot_id=? AND user_id=?""",
+        (record["season_id"], record["plot_id"], record["user_id"]),
+    ).fetchone()
+    if season is None:
+        raise conflict("所属茬次关联已变化，未恢复台账，请先核对茬次资料。")
+    day = record["happened_on"]
+    if (season["started_on"] and day < season["started_on"]) or (season["ended_on"] and day > season["ended_on"]):
+        raise conflict("作业日期与茬次当前起止日期不符，未恢复；请先核对茬次日期。")
+def restore_record(record_id: str, user_id: str) -> bool:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = _owned(conn, "farm_records", record_id, user_id)
+        plot = _owned(conn, "plots", record["plot_id"], user_id)
+        if plot["deleted_at"] is not None:
+            raise conflict("请先恢复所属地块，再恢复这条单独删除的台账。")
+        if record["deleted_at"] is None:
+            return False
+        _check_record_restore_season(conn, record)
+        conn.execute("UPDATE farm_records SET deleted_at=NULL WHERE id=?", (record_id,))
+    return True
+def purge_plot(plot_id: str, user_id: str, expected_revision: str) -> dict:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plot = _owned(conn, "plots", plot_id, user_id)
+        if plot["deleted_at"] is None:
+            raise conflict("只能最终删除回收站中的地块，请刷新后核对。")
+        _check_plot_links(conn, plot)
+        impact = _impact(conn, plot)
+        _check_revision(expected_revision, impact["revision"])
+        for table in ("farm_records", "farm_tasks", "plot_seasons"):
+            conn.execute(f"DELETE FROM {table} WHERE plot_id=? AND user_id=?", (plot_id, user_id))
+        conn.execute("DELETE FROM plots WHERE id=? AND user_id=?", (plot_id, user_id))
+
+云寻智慧农业工作台软件 1.0.0    第 10 页 / 共 60 页
+    return impact
+def purge_record(record_id: str, user_id: str, expected_revision: str) -> None:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        record = _owned(conn, "farm_records", record_id, user_id)
+        if record["deleted_at"] is None:
+            raise conflict("只能最终删除单独移入回收站的台账。")
+        _check_revision(expected_revision, _record_revision(record))
+        conn.execute("DELETE FROM farm_records WHERE id=? AND user_id=?", (record_id, user_id))
+# backend/app/repositories_economics.py
+import sqlite3
+from datetime import date
+from typing import Any
+from backend.app.core.database import get_connection
+from backend.app.repositories_records import _farm_record_conditions, add_days
+def list_harvest_safety(user_id: str, *, reference_date: str) -> list[dict[str, Any]]:
+    """按地块汇总截至查询日已登记的间隔期，取约束最晚的一条。
+    提醒保守覆盖同一地块的全部茬次和作物，换茬或改作物不会解除尚未到期的
+    提醒；未归茬记录也参与。这里只计算用户填入的天数，不判断标签合规性。
+    """
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT plot_id, plot_name, material, happened_on, safe_days FROM (
+                SELECT
+                    r.plot_id AS plot_id,
+                    p.name AS plot_name,
+                    r.material AS material,
+                    r.happened_on AS happened_on,
+                    r.safe_days AS safe_days,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY r.plot_id
+                        ORDER BY date(r.happened_on, '+' || r.safe_days || ' days') DESC,
+                                 r.happened_on DESC, r.id DESC
+                    ) AS row_number
+                FROM farm_records r
+                JOIN plots p ON p.id = r.plot_id
+                WHERE r.user_id = ? AND r.deleted_at IS NULL AND p.deleted_at IS NULL
+                    AND p.user_id=r.user_id AND r.kind = '打药' AND r.safe_days IS NOT NULL
+                    AND r.happened_on <= ?
+            )
+            WHERE row_number = 1
+            ORDER BY happened_on DESC
+            """,
+            (user_id, reference_date),
+        ).fetchall()
+    try:
+        today = date.fromisoformat(reference_date)
+    except ValueError:
+        return []
+
+云寻智慧农业工作台软件 1.0.0    第 11 页 / 共 60 页
+    safety: list[dict[str, Any]] = []
+    for row in rows:
+        safe_days = int(row["safe_days"])
+        earliest = add_days(row["happened_on"], safe_days)
+        days_remaining = None
+        if earliest:
+            days_remaining = (date.fromisoformat(earliest) - today).days
+        safety.append(
+            {
+                "plot_id": row["plot_id"],
+                "plot_name": row["plot_name"],
+                "material": row["material"],
+                "happened_on": row["happened_on"],
+                "safe_days": safe_days,
+                "earliest_harvest_on": earliest,
+                "days_remaining": days_remaining,
+                "in_safe_window": days_remaining is not None and days_remaining > 0,
+            }
+        )
+    return safety
+def _economics_row(row: dict[str, Any]) -> dict[str, Any]:
+    area = float(row["area_mu"])
+    total_cost = float(row["total_cost"])
+    total_yield = float(row["total_yield_kg"])
+    total_revenue = float(row["total_revenue"])
+    return {
+        "is_demo": bool(row.get("is_demo", False)),
+        "season_id": row["season_id"],
+        "plot_id": row["plot_id"],
+        "plot_name": row["plot_name"],
+        "crop": row["crop"],
+        "started_on": row["started_on"],
+        "ended_on": row["ended_on"],
+        "area_mu": area,
+        "record_count": int(row["record_count"]),
+        **{name: int(row[name]) for name in (
+            "recorded_cost_count", "missing_cost_count", "harvest_count", "complete_harvest_count",
+            "incomplete_harvest_count", "recorded_yield_count",
+        )},
+        "total_cost": round(total_cost, 2),
+        "total_yield_kg": round(total_yield, 2),
+        "total_revenue": round(total_revenue, 2),
+        "net_revenue": round(total_revenue - total_cost, 2),
+        "cost_per_mu": round(total_cost / area, 2) if area > 0 else None,
+        "yield_per_mu": round(total_yield / area, 2) if area > 0 else None,
+        "revenue_per_mu": round(total_revenue / area, 2) if area > 0 else None,
+        "net_per_mu": round((total_revenue - total_cost) / area, 2) if area > 0 else None,
+    }
+def _select_economics_rows(
+    conn: sqlite3.Connection, user_id: str, *, plot_id: str | None, season_id: str | None,
+
+云寻智慧农业工作台软件 1.0.0    第 12 页 / 共 60 页
+    year: int | None, data_scope: str,
+) -> list[dict[str, Any]]:
+    conditions, params = _farm_record_conditions(
+        user_id, plot_id=plot_id, season_id=season_id, year=year, data_scope=data_scope,
+    )
+    filtered_records_sql = (
+        f"WITH filtered_records AS (SELECT r.* FROM farm_records r "
+        f"WHERE {' AND '.join(conditions)})"
+    )
+    season_conditions = ["s.user_id = ?", "p.deleted_at IS NULL"]
+    season_params: list[Any] = [user_id]
+    if plot_id:
+        season_conditions.append("s.plot_id = ?")
+        season_params.append(plot_id)
+    if season_id:
+        season_conditions.append("s.id = ?")
+        season_params.append(season_id)
+    if data_scope != "all":
+        # 有匹配台账就显示这茬；只有空茬次才需要看茬次本身的来源。
+        season_conditions.append("(r.season_id IS NOT NULL OR s.is_demo = ?)")
+        season_params.append(int(data_scope == "demo"))
+    # 按年查看时略过空茬次，单独选中的茬次仍显示零条记录。
+    having_records = "HAVING COUNT(r.id) > 0" if year is not None and not season_id else ""
+    # LEFT JOIN 的空行不计入缺失数。0 是有效填写值，只有 NULL 才是未填。
+    totals_sql = """
+        COUNT(r.cost) AS recorded_cost_count,
+        SUM(CASE WHEN r.id IS NOT NULL AND r.cost IS NULL THEN 1 ELSE 0 END) AS missing_cost_count,
+        SUM(CASE WHEN r.kind = '采收' THEN 1 ELSE 0 END) AS harvest_count,
+        SUM(CASE WHEN r.kind = '采收' AND r.yield_kg IS NOT NULL AND r.unit_price IS NOT NULL
+             THEN 1 ELSE 0 END) AS complete_harvest_count,
+        SUM(CASE WHEN r.kind = '采收' AND (r.yield_kg IS NULL OR r.unit_price IS NULL)
+             THEN 1 ELSE 0 END) AS incomplete_harvest_count,
+        SUM(CASE WHEN r.kind = '采收' AND r.yield_kg IS NOT NULL THEN 1 ELSE 0 END) AS recorded_yield_count,
+        COUNT(r.id) AS record_count,
+        COALESCE(SUM(r.cost), 0) AS total_cost,
+        COALESCE(SUM(CASE WHEN r.kind = '采收' THEN r.yield_kg END), 0) AS total_yield_kg,
+        COALESCE(SUM(CASE WHEN r.kind = '采收' THEN r.yield_kg * r.unit_price END), 0) AS total_revenue
+    """
+    assigned_sql = f"""{filtered_records_sql}
+        SELECT
+            s.id AS season_id,
+            s.is_demo AS is_demo,
+            s.crop AS crop,
+            s.started_on AS started_on,
+            s.ended_on AS ended_on,
+            p.id AS plot_id,
+            p.name AS plot_name,
+            p.area_mu AS area_mu,
+            {totals_sql}
+        FROM plot_seasons s
+
+云寻智慧农业工作台软件 1.0.0    第 13 页 / 共 60 页
+        JOIN plots p ON p.id = s.plot_id AND p.user_id = s.user_id
+        LEFT JOIN filtered_records r ON r.season_id = s.id AND r.plot_id = p.id
+        WHERE {' AND '.join(season_conditions)}
+        GROUP BY s.id, s.crop, s.started_on, s.ended_on, p.id, p.name, p.area_mu
+        {having_records}
+        ORDER BY s.started_on DESC, s.id DESC
+    """
+    unassigned_sql = f"""{filtered_records_sql}
+        SELECT
+            NULL AS season_id,
+            p.is_demo AS is_demo,
+            '' AS crop,
+            NULL AS started_on,
+            NULL AS ended_on,
+            p.id AS plot_id,
+            p.name AS plot_name,
+            p.area_mu AS area_mu,
+            {totals_sql}
+        FROM filtered_records r
+        JOIN plots p ON p.id = r.plot_id AND p.user_id = r.user_id
+        WHERE r.season_id IS NULL
+        GROUP BY p.id, p.name, p.area_mu
+        ORDER BY p.name ASC
+    """
+    rows = []
+    if season_id != "unassigned":
+        rows.extend(conn.execute(assigned_sql, params + season_params))
+    if not season_id or season_id == "unassigned":
+        rows.extend(conn.execute(unassigned_sql, params))
+    return [_economics_row(dict(row)) for row in rows]
+def _select_record_years(conn: sqlite3.Connection, user_id: str, data_scope: str) -> list[int]:
+    # 年份选项覆盖该用户、该来源下的全部可见作业，切换地块时仍能选择原来的年份。
+    conditions, params = _farm_record_conditions(user_id, data_scope=data_scope)
+    rows = conn.execute(
+        f"""SELECT DISTINCT CAST(substr(r.happened_on, 1, 4) AS INTEGER) AS year
+            FROM farm_records r
+            WHERE {' AND '.join(conditions)}
+            ORDER BY year DESC""",
+        params,
+    ).fetchall()
+    return [row["year"] for row in rows if 1 <= row["year"] <= 9999]
+def summarize_farm_economics(
+    user_id: str, *, plot_id: str | None = None, season_id: str | None = None,
+    year: int | None = None, data_scope: str = "all",
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        conn.execute("BEGIN")
+        return _select_economics_rows(conn, user_id, plot_id=plot_id, season_id=season_id,
+                                      year=year, data_scope=data_scope)
+def list_farm_record_years(user_id: str, data_scope: str = "all") -> list[int]:
+
+云寻智慧农业工作台软件 1.0.0    第 14 页 / 共 60 页
+    with get_connection() as conn:
+        return _select_record_years(conn, user_id, data_scope)
+def read_economics_summary(
+    user_id: str, *, plot_id: str | None, season_id: str | None, year: int | None, data_scope: str,
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        # 改作业日期会同时影响金额和年份选项，两者要读同一份台账。
+        conn.execute("BEGIN")
+        rows = _select_economics_rows(conn, user_id, plot_id=plot_id, season_id=season_id,
+                                      year=year, data_scope=data_scope)
+        years = _select_record_years(conn, user_id, data_scope)
+    return {"plots": rows, "available_years": years, "year_basis": "happened_on"}
+# backend/app/repositories_onboarding.py
+"""首次使用状态与演示数据；来源标识不可经普通业务写接口修改。"""
+import sqlite3
+import uuid
+from datetime import date, timedelta
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.errors import conflict, not_found
+from backend.app.core.time import now_iso
+def _visible_demo_count(conn: sqlite3.Connection, user_id: str) -> int:
+    # 一个地块进回收站后，挂在它下面的资料一起隐藏。无地块的待办仍可见。
+    return conn.execute(
+        """WITH visible_plots AS (
+               SELECT id, is_demo FROM plots WHERE user_id=:user AND deleted_at IS NULL
+           )
+           SELECT (SELECT COUNT(*) FROM visible_plots WHERE is_demo=1)
+                + (SELECT COUNT(*) FROM plot_seasons
+                   WHERE user_id=:user AND is_demo=1 AND plot_id IN (SELECT id FROM visible_plots))
+                + (SELECT COUNT(*) FROM farm_records
+                   WHERE user_id=:user AND is_demo=1 AND deleted_at IS NULL
+                     AND plot_id IN (SELECT id FROM visible_plots))
+                + (SELECT COUNT(*) FROM farm_tasks
+                   WHERE user_id=:user AND is_demo=1
+                     AND (plot_id IS NULL OR plot_id IN (SELECT id FROM visible_plots)))""",
+        {"user": user_id},
+    ).fetchone()[0]
+def onboarding_status(user_id: str) -> dict:
+    with get_connection() as conn:
+        conn.execute("BEGIN")
+        user = conn.execute("SELECT onboarding_skipped FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise not_found("用户不存在。")
+        plot = conn.execute(
+            "SELECT id FROM plots WHERE user_id = ? AND is_demo = 0 "
+            "AND deleted_at IS NULL ORDER BY created_at, id LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        season = conn.execute("""SELECT s.id FROM plot_seasons s JOIN plots p ON p.id = s.plot_id
+
+云寻智慧农业工作台软件 1.0.0    第 15 页 / 共 60 页
+            WHERE s.user_id = ? AND p.user_id = ? AND p.deleted_at IS NULL
+              AND s.is_demo = 0 AND p.is_demo = 0 LIMIT 1""", (user_id, user_id)).fetchone()
+        record = conn.execute("""SELECT r.id FROM farm_records r JOIN plots p ON p.id = r.plot_id
+            WHERE r.user_id = ? AND p.user_id = ? AND p.deleted_at IS NULL AND r.deleted_at IS NULL
+              AND r.is_demo = 0 AND p.is_demo = 0 LIMIT 1""", (user_id, user_id)).fetchone()
+        state = conn.execute("SELECT loaded FROM demo_data_state WHERE user_id = ?", (user_id,)).fetchone()
+        demo_count = _visible_demo_count(conn, user_id)
+    return {"plot_done": plot is not None, "season_done": season is not None, "record_done": record is not None,
+            "first_plot_id": plot["id"] if plot else None, "skipped": bool(user["onboarding_skipped"]),
+            "demo_loaded": bool(state and state["loaded"]), "demo_count": demo_count}
+def set_onboarding_skipped(user_id: str, skipped: bool) -> None:
+    with get_connection() as conn:
+        if conn.execute(
+            "UPDATE users SET onboarding_skipped = ? WHERE id = ?",
+            (int(skipped), user_id),
+        ).rowcount == 0:
+            raise not_found("用户不存在。")
+def load_demo_data(user_id: str) -> bool:
+    """返回是否已加载。写锁覆盖状态判断、种子创建与标记，失败全部回滚。"""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute("SELECT is_guest FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user or not user["is_guest"]:
+            raise HTTPException(status_code=403, detail="仅访客可加载演示数据。")
+        state = conn.execute("SELECT loaded FROM demo_data_state WHERE user_id = ?", (user_id,)).fetchone()
+        if state and state["loaded"]:
+            return True
+        timestamp = now_iso()
+        today = date.today()
+        def day(offset: int) -> str:
+            return (today + timedelta(days=offset)).isoformat()
+        plot_id, season_id = uuid.uuid4().hex, uuid.uuid4().hex
+        note = "演示数据，仅用于了解功能，不代表实际经营成果。"
+        conn.execute("""INSERT INTO plots
+            (id,user_id,name,area_mu,soil_type,irrigation,notes,created_at,updated_at,is_demo)
+            VALUES (?,?,?,2,'壤土','滴灌',?,?,?,1)""", (plot_id, user_id, "演示菜地", note, timestamp, timestamp))
+        conn.execute("""INSERT INTO plot_seasons
+            (id,user_id,plot_id,crop,started_on,notes,created_at,updated_at,is_demo)
+            VALUES (?,?,?,'番茄',?,?,?,?,1)""", (season_id, user_id, plot_id, day(-100), note, timestamp, timestamp))
+        for kind, offset, cost, quantity, yield_kg, price in (
+            ("播种", -95, 120, "示例苗款", None, None),
+            ("施肥", -60, 80, "示例肥料", None, None),
+            ("采收", -1, 0, "", 300, 2),
+        ):
+            conn.execute("""INSERT INTO farm_records
+                (id,user_id,plot_id,season_id,kind,happened_on,crop,detail,quantity,cost,yield_kg,unit_price,created_at,is_demo)
+                VALUES (?,?,?,?,?,?,'番茄',?,?,?,?,?,?,1)""",
+                (
+                    uuid.uuid4().hex, user_id, plot_id, season_id, kind, day(offset),
+                    note, quantity, cost, yield_kg, price, timestamp,
+
+云寻智慧农业工作台软件 1.0.0    第 16 页 / 共 60 页
+                ))
+        for title, offset in (("演示·复查墒情", -1), ("演示·整理采收账目", 0)):
+            conn.execute("""INSERT INTO farm_tasks (id,user_id,plot_id,title,due_on,notes,created_at,is_demo)
+                VALUES (?,?,?,?,?,?,?,1)""",
+                (uuid.uuid4().hex, user_id, plot_id, title, day(offset), note, timestamp))
+        conn.execute(
+            "INSERT INTO demo_data_state (user_id,loaded) VALUES (?,1) "
+            "ON CONFLICT(user_id) DO UPDATE SET loaded=1",
+            (user_id,),
+        )
+    return False
+def _check_demo_trash(conn: sqlite3.Connection, user_id: str) -> None:
+    for table, message in (
+        ("farm_records", "演示资料仍在回收站，请先恢复或最终删除，再清空演示数据。"),
+        ("plots", "演示地块仍在回收站，请先恢复或最终删除，再清空演示数据。"),
+    ):
+        trashed = conn.execute(
+            f"SELECT 1 FROM {table} WHERE user_id=? AND is_demo=1 AND deleted_at IS NOT NULL LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if trashed:
+            raise conflict(message)
+    for table in ("plot_seasons", "farm_records", "farm_tasks"):
+        hidden = conn.execute(
+            f"""SELECT 1 FROM {table} x JOIN plots p ON p.id=x.plot_id
+                WHERE x.user_id=? AND x.is_demo=1 AND p.deleted_at IS NOT NULL LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+        if hidden:
+            raise conflict("演示关联资料仍在回收站，请先处理回收站，再清空演示数据。")
+def clear_demo_data(user_id: str) -> dict:
+    removed, retained = {}, {}
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_demo_trash(conn, user_id)
+        for table in ("farm_records", "farm_tasks"):
+            removed[table] = conn.execute(
+                f"DELETE FROM {table} WHERE user_id = ? AND is_demo = 1", (user_id,)
+            ).rowcount
+        # 回收站里的真实台账以后还可以恢复，也要为它保留原茬次和地块。
+        removed["plot_seasons"] = conn.execute(
+            """DELETE FROM plot_seasons WHERE user_id = ? AND is_demo = 1
+            AND NOT EXISTS (SELECT 1 FROM farm_records r WHERE r.season_id = plot_seasons.id)""",
+            (user_id,),
+        ).rowcount
+        retained["plot_seasons"] = conn.execute(
+            "UPDATE plot_seasons SET is_demo=0 WHERE user_id=? AND is_demo=1", (user_id,)
+        ).rowcount
+        removed["plots"] = conn.execute("""DELETE FROM plots WHERE user_id = ? AND is_demo = 1
+            AND NOT EXISTS (SELECT 1 FROM farm_records r WHERE r.plot_id = plots.id)
+
+云寻智慧农业工作台软件 1.0.0    第 17 页 / 共 60 页
+            AND NOT EXISTS (SELECT 1 FROM farm_tasks t WHERE t.plot_id = plots.id)
+            AND NOT EXISTS (SELECT 1 FROM plot_seasons s WHERE s.plot_id = plots.id)""", (user_id,)).rowcount
+        retained["plots"] = conn.execute(
+            "UPDATE plots SET is_demo=0 WHERE user_id=? AND is_demo=1", (user_id,)
+        ).rowcount
+        conn.execute("UPDATE demo_data_state SET loaded=0 WHERE user_id=?", (user_id,))
+    return {"removed": removed, "retained": retained}
+# backend/app/services/farm.py
+import logging
+import uuid
+from typing import Any
+from fastapi import HTTPException
+from backend.app.core.audit import log_event
+from backend.app.core.errors import conflict, not_found
+from backend.app.core.security import safe_fingerprint
+from backend.app.repositories import (
+    ECONOMICS_SCOPES,
+    count_farm_records,
+    count_plots,
+    create_farm_record,
+    create_farm_task,
+    create_plot_with_first_season,
+    create_season,
+    delete_farm_record,
+    delete_farm_task,
+    delete_plot_with_records,
+    delete_season,
+    get_active_season,
+    get_farm_record,
+    get_farm_task,
+    get_plot,
+    get_season,
+    list_farm_records_page,
+    list_open_farm_tasks,
+    list_plots,
+    list_recent_done_farm_tasks,
+    list_seasons,
+    read_economics_summary,
+    update_farm_record,
+    update_farm_task,
+    update_plot_with_active_season,
+    update_season,
+)
+logger = logging.getLogger("yunxun.backend.farm")
+def require_plot_owner(plot_id: str, user_id: str) -> dict[str, Any]:
+    """校验地块归属。
+    地块不存在和地块属于别人都返回 404：不让调用方通过状态码探测别人是否
+    存在某个地块。
+    """
+    plot = get_plot(plot_id)
+
+云寻智慧农业工作台软件 1.0.0    第 18 页 / 共 60 页
+    if not plot or plot["user_id"] != user_id:
+        raise not_found("地块不存在或已被删除。")
+    return plot
+def _plot_by_id(user_id: str, plot_id: str) -> dict[str, Any]:
+    """从地块列表里取回单块地，这样带出的茬次字段与列表完全一致。"""
+    for item in list_plots(user_id):
+        if item["id"] == plot_id:
+            return item
+    raise not_found("地块不存在或已被删除。")
+def require_season_owner(season_id: str, user_id: str) -> dict[str, Any]:
+    season = get_season(season_id)
+    if not season or season["user_id"] != user_id:
+        raise not_found("茬次不存在或已被删除。")
+    return season
+def list_user_seasons(user_id: str, *, plot_id: str | None = None) -> list[dict[str, Any]]:
+    """服务层统一入口，当前为薄转发；路由只依赖 service 层，不直接调仓储。"""
+    return list_seasons(user_id, plot_id=plot_id)
+def create_user_season(
+    user_id: str,
+    client_host: str,
+    plot_id: str,
+    crop: str,
+    started_on: str | None,
+    notes: str,
+) -> dict[str, Any]:
+    require_plot_owner(plot_id, user_id)
+    active = get_active_season(plot_id)
+    if active:
+        # 不静默改写上一茬的结束日：让农户自己决定那一茬什么时候结束。
+        raise conflict(f"该地块还有进行中的茬次（{active['crop']}），请先结束它再开始新茬。")
+    season = create_season(
+        user_id=user_id,
+        plot_id=plot_id,
+        crop=crop.strip(),
+        started_on=started_on or None,
+        notes=notes.strip(),
+    )
+    log_event(
+        logger,
+        "season_create",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        season_id=season["id"],
+        plot_id=plot_id,
+        crop=season["crop"],
+    )
+    return season
+def update_user_season(
+    season_id: str,
+    user_id: str,
+
+云寻智慧农业工作台软件 1.0.0    第 19 页 / 共 60 页
+    client_host: str,
+    crop: str,
+    started_on: str | None,
+    ended_on: str | None,
+    notes: str,
+) -> dict[str, Any]:
+    existing = require_season_owner(season_id, user_id)
+    # 日期先后与台账范围由 update_season 在写锁内统一校验，这里只处理业务冲突。
+    if ended_on is None:
+        active = get_active_season(existing["plot_id"])
+        if active and active["id"] != season_id:
+            raise conflict("该地块已有进行中的茬次，请先结束它再重开旧茬。")
+    season = update_season(
+        season_id,
+        crop=crop.strip(),
+        started_on=started_on or None,
+        ended_on=ended_on or None,
+        notes=notes.strip(),
+    )
+    log_event(
+        logger,
+        "season_update",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        season_id=season_id,
+        active=season["active"],
+    )
+    return season
+def delete_user_season(season_id: str, user_id: str, client_host: str) -> None:
+    require_season_owner(season_id, user_id)
+    delete_season(season_id)
+    log_event(
+        logger,
+        "season_delete",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        season_id=season_id,
+    )
+def list_user_plots(user_id: str, *, today: str | None = None) -> list[dict[str, Any]]:
+    """服务层统一入口，当前为薄转发；路由只依赖 service 层，不直接调仓储。"""
+    return list_plots(user_id, reference_date=today)
+def create_user_plot(
+    user_id: str,
+    client_host: str,
+    name: str,
+    area_mu: float,
+    soil_type: str,
+    irrigation: str,
+    crop: str,
+    planted_on: str | None,
+
+云寻智慧农业工作台软件 1.0.0    第 20 页 / 共 60 页
+    notes: str,
+) -> dict[str, Any]:
+    plot = create_plot_with_first_season(
+        user_id=user_id,
+        name=name.strip(),
+        area_mu=area_mu,
+        soil_type=soil_type.strip(),
+        irrigation=irrigation.strip(),
+        notes=notes.strip(),
+        crop=crop.strip(),
+        started_on=planted_on or None,
+    )
+    log_event(
+        logger,
+        "plot_create",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        plot_id=plot["id"],
+        crop=crop.strip(),
+    )
+    return _plot_by_id(user_id, plot["id"])
+def update_user_plot(
+    plot_id: str,
+    user_id: str,
+    client_host: str,
+    name: str,
+    area_mu: float,
+    soil_type: str,
+    irrigation: str,
+    crop: str | None,
+    planted_on: str | None,
+    notes: str,
+) -> dict[str, Any]:
+    require_plot_owner(plot_id, user_id)
+    update_plot_with_active_season(
+        plot_id,
+        user_id=user_id,
+        name=name.strip(),
+        area_mu=area_mu,
+        soil_type=soil_type.strip(),
+        irrigation=irrigation.strip(),
+        notes=notes.strip(),
+        crop=crop.strip() if crop else None,
+        started_on=planted_on or None,
+    )
+    plot = _plot_by_id(user_id, plot_id)
+    log_event(
+        logger,
+        "plot_update",
+        user_id=user_id,
+
+云寻智慧农业工作台软件 1.0.0    第 21 页 / 共 60 页
+        client_fingerprint=safe_fingerprint(client_host),
+        plot_id=plot_id,
+        crop=plot["crop"],
+    )
+    return plot
+def delete_user_plot(
+    plot_id: str, user_id: str, client_host: str, expected_revision: str | None = None,
+) -> tuple[int, int]:
+    """地块移入回收站，子项继承可见性；保留原响应计数字段。"""
+    require_plot_owner(plot_id, user_id)
+    removed_records, removed_tasks = delete_plot_with_records(plot_id, user_id, expected_revision)
+    log_event(
+        logger,
+        "plot_delete",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        plot_id=plot_id,
+        removed_records=removed_records,
+        removed_tasks=removed_tasks,
+    )
+    return removed_records, removed_tasks
+def list_user_farm_records(
+    user_id: str,
+    *,
+    plot_id: str | None,
+    limit: int,
+    cursor: tuple[str, str] | None,
+    kind: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    season_id: str | None = None,
+    economics_scope: str = "all",
+    year: int | None = None,
+    data_scope: str = "all",
+) -> tuple[list[dict[str, Any]], bool]:
+    validate_farm_record_filters(user_id, plot_id=plot_id, season_id=season_id, date_from=date_from,
+                                 date_to=date_to, economics_scope=economics_scope, data_scope=data_scope)
+    return list_farm_records_page(user_id, plot_id=plot_id, limit=limit, cursor=cursor,
+                                  kind=kind, date_from=date_from, date_to=date_to, season_id=season_id,
+                                  economics_scope=economics_scope, year=year, data_scope=data_scope)
+def validate_farm_record_filters(
+    user_id: str, *, plot_id: str | None = None, season_id: str | None = None,
+    date_from: str | None = None, date_to: str | None = None,
+    economics_scope: str = "all", data_scope: str = "all",
+) -> None:
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="筛选结束日期不能早于开始日期。")
+    _validate_record_season_filter(user_id, plot_id, season_id)
+    validate_data_scope(data_scope)
+    if economics_scope not in ECONOMICS_SCOPES:
+
+云寻智慧农业工作台软件 1.0.0    第 22 页 / 共 60 页
+        raise HTTPException(status_code=422, detail="收支明细类型无效。")
+def _validate_record_season_filter(user_id: str, plot_id: str | None, season_id: str | None) -> None:
+    if season_id and season_id != "unassigned":
+        season = require_season_owner(season_id, user_id)
+        if plot_id and season["plot_id"] != plot_id:
+            raise not_found("茬次不属于该地块。")
+def _prepare_farm_record(
+    user_id: str,
+    plot_id: str,
+    kind: str,
+    happened_on: str,
+    crop: str,
+    detail: str,
+    quantity: str,
+    cost: float | None,
+    material: str = "",
+    safe_days: int | None = None,
+    yield_kg: float | None = None,
+    unit_price: float | None = None,
+    season_id: str | None = None,
+    auto_select_season: bool = True,
+) -> dict[str, Any]:
+    # 此处只规范化输入和初查归属；日期、自动归茬及默认作物在写事务内确定。
+    require_plot_owner(plot_id, user_id)
+    if season_id is not None:
+        season = require_season_owner(season_id, user_id)
+        if season["plot_id"] != plot_id:
+            raise not_found("茬次不属于该地块。")
+    return dict(
+        plot_id=plot_id,
+        season_id=season_id,
+        auto_select_season=auto_select_season,
+        kind=kind,
+        happened_on=happened_on,
+        crop=crop.strip(),
+        detail=detail.strip(),
+        quantity=quantity.strip(),
+        cost=cost,
+        material=material.strip() if kind in {"施肥", "打药"} else "",
+        safe_days=safe_days if kind == "打药" else None,
+        yield_kg=yield_kg if kind == "采收" else None,
+        unit_price=unit_price if kind == "采收" else None,
+    )
+def create_user_farm_record(
+    user_id: str,
+    client_host: str,
+    plot_id: str,
+    kind: str,
+    happened_on: str,
+    crop: str,
+
+云寻智慧农业工作台软件 1.0.0    第 23 页 / 共 60 页
+    detail: str,
+    quantity: str,
+    cost: float | None,
+    material: str = "",
+    safe_days: int | None = None,
+    yield_kg: float | None = None,
+    unit_price: float | None = None,
+    season_id: str | None = None,
+    auto_select_season: bool = True,
+    submission_id: str | None = None,
+) -> dict[str, Any]:
+    values = _prepare_farm_record(
+        user_id, plot_id, kind, happened_on, crop, detail, quantity, cost,
+        material, safe_days, yield_kg, unit_price, season_id, auto_select_season,
+    )
+    # 用户参与派生主键，其他用户即使使用相同提交标识也无法命中本人的记录。
+    record_id = uuid.uuid5(uuid.NAMESPACE_URL, f"yunxun:{user_id}:{submission_id}").hex if submission_id else None
+    record = create_farm_record(user_id=user_id, record_id=record_id, **values)
+    log_event(
+        logger,
+        "farm_record_create",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        record_id=record["id"],
+        plot_id=plot_id,
+        kind=kind,
+        happened_on=happened_on,
+    )
+    return record
+def update_user_farm_record(
+    record_id: str, user_id: str, client_host: str, **values: Any,
+) -> dict[str, Any]:
+    existing = get_farm_record(record_id)
+    if not existing or existing["user_id"] != user_id:
+        raise not_found("农事记录不存在或已被删除。")
+    prepared = _prepare_farm_record(user_id=user_id, **values)
+    record = update_farm_record(record_id, user_id, **prepared)
+    log_event(logger, "farm_record_update", user_id=user_id,
+              client_fingerprint=safe_fingerprint(client_host), record_id=record_id,
+              plot_id=record["plot_id"], kind=record["kind"], happened_on=record["happened_on"])
+    return record
+def delete_user_farm_record(record_id: str, user_id: str, client_host: str) -> None:
+    record = get_farm_record(record_id)
+    if not record or record["user_id"] != user_id:
+        raise not_found("农事记录不存在或已被删除。")
+    delete_farm_record(record_id, user_id)
+    log_event(
+        logger,
+        "farm_record_delete",
+        user_id=user_id,
+
+云寻智慧农业工作台软件 1.0.0    第 24 页 / 共 60 页
+        client_fingerprint=safe_fingerprint(client_host),
+        record_id=record_id,
+        plot_id=record["plot_id"],
+    )
+def summarize_user_farm_records(user_id: str) -> dict[str, int]:
+    return {"plot_count": count_plots(user_id), "record_count": count_farm_records(user_id)}
+def summarize_user_farm_economics(
+    user_id: str, *, plot_id: str | None = None, season_id: str | None = None,
+    year: int | None = None, data_scope: str = "all",
+) -> dict[str, Any]:
+    if plot_id:
+        require_plot_owner(plot_id, user_id)
+    _validate_record_season_filter(user_id, plot_id, season_id)
+    validate_data_scope(data_scope)
+    return read_economics_summary(user_id, plot_id=plot_id, season_id=season_id,
+                                  year=year, data_scope=data_scope)
+def validate_data_scope(data_scope: str) -> None:
+    if data_scope not in {"all", "real", "demo"}:
+        raise HTTPException(status_code=422, detail="数据来源只能是全部、真实或演示。")
+def require_task_owner(task_id: str, user_id: str) -> dict[str, Any]:
+    task = get_farm_task(task_id)
+    if not task or task["user_id"] != user_id:
+        raise not_found("待办事项不存在或已被删除。")
+    return task
+def list_user_farm_tasks(user_id: str) -> dict[str, Any]:
+    return {
+        "tasks": list_open_farm_tasks(user_id),
+        "recent_done": list_recent_done_farm_tasks(user_id),
+    }
+def create_user_farm_task(
+    user_id: str,
+    client_host: str,
+    plot_id: str | None,
+    title: str,
+    due_on: str,
+    notes: str,
+) -> dict[str, Any]:
+    if plot_id:
+        require_plot_owner(plot_id, user_id)
+    task = create_farm_task(
+        user_id=user_id,
+        plot_id=plot_id or None,
+        title=title.strip(),
+        due_on=due_on,
+        notes=notes.strip(),
+    )
+    log_event(
+        logger,
+        "farm_task_create",
+        user_id=user_id,
+
+云寻智慧农业工作台软件 1.0.0    第 25 页 / 共 60 页
+        client_fingerprint=safe_fingerprint(client_host),
+        task_id=task["id"],
+        plot_id=plot_id or "",
+        due_on=due_on,
+    )
+    return task
+def update_user_farm_task(
+    task_id: str,
+    user_id: str,
+    client_host: str,
+    plot_id: str | None,
+    title: str,
+    due_on: str,
+    notes: str,
+    done: bool,
+) -> dict[str, Any]:
+    require_task_owner(task_id, user_id)
+    if plot_id:
+        require_plot_owner(plot_id, user_id)
+    task = update_farm_task(
+        task_id,
+        plot_id=plot_id or None,
+        title=title.strip(),
+        due_on=due_on,
+        notes=notes.strip(),
+        done=done,
+    )
+    log_event(
+        logger,
+        "farm_task_update",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        task_id=task_id,
+        done=done,
+    )
+    return task
+def delete_user_farm_task(task_id: str, user_id: str, client_host: str) -> None:
+    require_task_owner(task_id, user_id)
+    delete_farm_task(task_id)
+    log_event(
+        logger,
+        "farm_task_delete",
+        user_id=user_id,
+        client_fingerprint=safe_fingerprint(client_host),
+        task_id=task_id,
+    )
+# backend/app/services/exports.py
+"""面向用户的业务 CSV，使用标准库，无磁盘文件或数据库备份功能。"""
+import csv
+import io
+
+云寻智慧农业工作台软件 1.0.0    第 26 页 / 共 60 页
+import re
+import unicodedata
+from datetime import date
+from typing import Any, Iterable
+from urllib.parse import quote
+from fastapi import Response
+from backend.app.repositories import export_farm_records
+from backend.app.services.farm import (
+    require_plot_owner, require_season_owner, summarize_user_farm_economics,
+    validate_farm_record_filters,
+)
+SOURCES = {"all": "全部记录含演示", "real": "真实记录", "demo": "演示记录"}
+SCOPES = {"all": "全部账目", "cost": "已记录支出", "revenue": "已完整记录收入",
+          "missing_cost": "费用未填", "incomplete_harvest": "采收待补录"}
+ACCOUNTING_NOTE = "已记录收支差额=已记录收入-已记录支出；收入仅含产量和单价完整的采收；未记录的人工、地租等不包含在内"
+def safe_csv_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        # 来自数值列或计算结果的负数仍是数字，不能按文本公式处理。
+        return value
+    # Excel 会忽略某些前导空白/控制字符；还需覆盖全角公式前缀。
+    start = 0
+    while start < len(value) and (value[start].isspace() or unicodedata.category(value[start]).startswith("C")):
+        start += 1
+    significant = unicodedata.normalize("NFKC", value[start:start + 1])
+    if (significant in {"=", "+", "-", "@"}
+            or (value and unicodedata.category(value[0]).startswith("C"))):
+        # 放在引号内的 Tab 面向 Excel；单引号也让其他解析器保留文本语义。
+        return "\t'" + value
+    return value
+def csv_response(filename: str, headers: list[str], rows: Iterable[list[Any]]) -> Response:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    writer.writerow(headers)
+    count = 0
+    for row in rows:
+        writer.writerow([safe_csv_cell(value) for value in row])
+        count += 1
+    return Response(output.getvalue().encode("utf-8-sig"), media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": f"attachment; filename=yunxun-export.csv; filename*=UTF-8''{quote(filename, safe='')}",
+        "Cache-Control": "no-store", "X-Export-Row-Count": str(count),
+    })
+def export_filename(title: str, user_id: str, filters: dict[str, Any]) -> str:
+    plot_id, season_id = filters.get("plot_id"), filters.get("season_id")
+    season = require_season_owner(season_id, user_id) if season_id and season_id != "unassigned" else None
+    effective_plot = plot_id or (season["plot_id"] if season else None)
+    parts = [title, SOURCES[filters.get("data_scope", "all")]]
+    parts.append(require_plot_owner(effective_plot, user_id)["name"] if effective_plot else "全部地块")
+    if season:
+
+云寻智慧农业工作台软件 1.0.0    第 27 页 / 共 60 页
+        parts.extend([season["crop"], f"{season['started_on'] or '起始未填'}至{season['ended_on'] or '进行中'}"])
+    else:
+        parts.append("未归茬" if season_id else "全部茬次")
+    if filters.get("kind"):
+        parts.append(filters["kind"])
+    if filters.get("year"):
+        parts.append(f"作业{filters['year']}年")
+    if filters.get("date_from") or filters.get("date_to"):
+        parts.append(f"{filters.get('date_from') or '起始不限'}至{filters.get('date_to') or '结束不限'}")
+    if filters.get("economics_scope", "all") != "all":
+        parts.append(SCOPES[filters["economics_scope"]])
+    parts.append(f"导出{date.today().isoformat()}")
+    # 文件名不携带用户 ID；移除路径分隔符、控制字符与跨平台非法字符。
+    name = "_".join(parts)
+    name = "".join("_" if unicodedata.category(char).startswith("C") else char for char in name)
+    return re.sub(r'[<>:"/\\|?*]', "_", name).strip(". ") + ".csv"
+RECORD_HEADERS = [
+    "地块", "作业作物", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "作业日期", "作业类型",
+    "投入品", "用量（原填写内容及单位）", "费用（元）", "采收产量（公斤）", "采收单价（元/公斤）",
+    "已记录收入（元）", "登记间隔期（天）", "说明", "记录来源",
+]
+def _record_row(record: dict[str, Any]) -> list[Any]:
+    kind = record["kind"]
+    yield_kg = record["yield_kg"] if kind == "采收" else None
+    price = record["unit_price"] if kind == "采收" else None
+    income = yield_kg * price if yield_kg is not None and price is not None else None
+    if record["season_crop"] is not None:
+        assignment = "已归茬"
+    elif record["season_id"]:
+        assignment = "茬次关联不可用"
+    else:
+        assignment = "未归茬"
+    return [
+        record["plot_name"], record["crop"], record["season_crop"], assignment,
+        record["season_started_on"], record["season_ended_on"], record["happened_on"], kind,
+        record["material"] if kind in {"施肥", "打药"} else None, record["quantity"], record["cost"],
+        yield_kg, price, income, record["safe_days"] if kind == "打药" else None,
+        record["detail"], "演示记录" if record["is_demo"] else "真实记录",
+    ]
+def export_user_records(user_id: str, **filters: Any) -> Response:
+    validate_farm_record_filters(user_id, **{key: value for key, value in filters.items()
+        if key in {"plot_id", "season_id", "date_from", "date_to", "economics_scope", "data_scope"}})
+    filename = export_filename("农事台账", user_id, filters)
+    records = export_farm_records(user_id, **filters)
+    return csv_response(filename, RECORD_HEADERS, (_record_row(record) for record in records))
+ECONOMICS_HEADERS = [
+    "地块", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "当前登记面积（亩）", "记录次数",
+    "已记录支出（元）", "已记录产量（公斤）", "已记录收入（元）", "已记录收支差额（元）",
+    "亩均支出（元/亩）", "亩均产量（公斤/亩）", "亩均收入（元/亩）", "亩均收支差额（元/亩）",
+    "费用未填（条）", "采收待补录（条）", "费用已填（条）", "完整采收（条）", "产量已填（条）",
+
+云寻智慧农业工作台软件 1.0.0    第 28 页 / 共 60 页
+    "作业年份", "年度口径", "统计数据来源", "核算说明",
+]
+def _economics_row(row: dict[str, Any], year: int | str, source: str) -> list[Any]:
+    # 有记录却一笔也没填时留空；空茬次沿用汇总值 0。
+    cost_missing = row["recorded_cost_count"] == 0 and row["missing_cost_count"] > 0
+    income_missing = row["complete_harvest_count"] == 0 and row["incomplete_harvest_count"] > 0
+    yield_missing = row["recorded_yield_count"] == 0 and row["incomplete_harvest_count"] > 0
+    return [
+        row["plot_name"], row["crop"], "已归茬" if row["season_id"] else "未归茬",
+        row["started_on"], row["ended_on"], row["area_mu"], row["record_count"],
+        None if cost_missing else row["total_cost"],
+        None if yield_missing else row["total_yield_kg"],
+        None if income_missing else row["total_revenue"],
+        row["net_revenue"],
+        None if cost_missing else row["cost_per_mu"],
+        None if yield_missing else row["yield_per_mu"],
+        None if income_missing else row["revenue_per_mu"],
+        row["net_per_mu"], row["missing_cost_count"], row["incomplete_harvest_count"],
+        row["recorded_cost_count"], row["complete_harvest_count"], row["recorded_yield_count"],
+        year, "按作业日期", source, ACCOUNTING_NOTE,
+    ]
+def export_user_economics(user_id: str, **filters: Any) -> Response:
+    result = summarize_user_farm_economics(user_id, **filters)
+    filename = export_filename("每茬收支汇总", user_id, filters)
+    year = filters.get("year") or "全部年份"
+    source = SOURCES[filters.get("data_scope", "all")]
+    rows = (_economics_row(row, year, source) for row in result["plots"])
+    return csv_response(filename, ECONOMICS_HEADERS, rows)
+# backend/main.py
+import socket
+import sys
+from pathlib import Path
+import uvicorn
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from backend.app.core.config import get_settings
+def _is_port_available(host: str, port: int) -> bool:
+    probe_host = "0.0.0.0" if host in {"0.0.0.0", "::"} else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((probe_host, port))
+        except OSError:
+            return False
+    return True
+def main() -> None:
+    settings = get_settings()
+    if not _is_port_available(settings.host, settings.port):
+        raise SystemExit(
+
+云寻智慧农业工作台软件 1.0.0    第 29 页 / 共 60 页
+            f"端口 {settings.port} 已被占用。请修改环境变量 YUNXUN_PORT 或 PORT 后重新启动后端。"
+        )
+    uvicorn.run(
+        "backend.app.main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=settings.debug,
+    )
+if __name__ == "__main__":
+    main()
+# backend/app/main.py
+import logging
+import time
+from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from backend.app.api.routes import auth, farm, system, tools
+from backend.app.core.config import get_settings, validate_startup_settings
+from backend.app.core.database import init_db
+from backend.app.core.exceptions import (
+    error_response,
+    http_exception_handler,
+    unexpected_exception_handler,
+    validation_exception_handler,
+)
+from backend.app.core.runtime_status import log_runtime_status
+from backend.app.core.request_context import normalize_request_id, reset_request_id, set_request_id
+from backend.app.core.csrf import validate_csrf_request
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("yunxun.backend")
+def create_app() -> FastAPI:
+    settings = get_settings()
+    validate_startup_settings(settings)
+    log_runtime_status(logger, settings)
+    init_db()
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        debug=settings.debug,
+        docs_url="/docs" if settings.docs_enabled else None,
+        redoc_url="/redoc" if settings.docs_enabled else None,
+    )
+    @app.middleware("http")
+    async def csrf_guard(request, call_next):
+        try:
+            if request.url.path.startswith("/api/"):
+                validate_csrf_request(request)
+        except HTTPException as exc:
+            return await http_exception_handler(request, exc)
+        return await call_next(request)
+
+云寻智慧农业工作台软件 1.0.0    第 30 页 / 共 60 页
+    # 请求上下文在最外层，CORS 包住 CSRF 拒绝响应，使浏览器也能读取 403 JSON。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=True,
+        allow_methods=settings.cors_methods,
+        allow_headers=settings.cors_headers,
+        expose_headers=["Content-Disposition", "X-Export-Row-Count"],
+    )
+    @app.middleware("http")
+    async def request_context(request, call_next):
+        request_id = normalize_request_id(request.headers.get("X-Request-ID"))
+        context_token = set_request_id(request_id)
+        started = time.perf_counter()
+        status_code = 500
+        try:
+            content_length = request.headers.get("content-length", "")
+            if content_length.isdigit() and int(content_length) > 10 * 1024 * 1024:
+                response = error_response("请求体过大。", 413, code="REQUEST_TOO_LARGE")
+            else:
+                response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+            if not request.url.path.startswith(("/docs", "/redoc", "/openapi.json")):
+                response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+            return response
+        finally:
+            logger.info(
+                "event=http_request method=%s path=%s status_code=%d duration_ms=%d request_id=%s",
+                request.method,
+                request.url.path,
+                status_code,
+                round((time.perf_counter() - started) * 1000),
+                request_id,
+            )
+            reset_request_id(context_token)
+    app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    app.add_exception_handler(Exception, unexpected_exception_handler)
+    app.include_router(system.router)
+    app.include_router(auth.router)
+    app.include_router(tools.router)
+    app.include_router(farm.router)
+    logger.info("Application initialized", extra={"host": settings.host, "port": settings.port})
+    return app
+app = create_app()
+
+云寻智慧农业工作台软件 1.0.0    第 31 页 / 共 60 页
+# backend/app/repositories_plots.py
+import sqlite3
+import uuid
+from datetime import datetime
+from typing import Any
+from backend.app.core.database import get_connection
+from backend.app.core.errors import not_found
+from backend.app.core.time import now_iso
+from backend.app.repositories_users import _fetchone
+from backend.app.repositories_seasons import (
+    _check_plot_reference,
+    _insert_season,
+    _update_season_row,
+)
+from backend.app.repositories_economics import list_harvest_safety
+def public_plot(record: dict[str, Any]) -> dict[str, Any]:
+    """地块投影。
+    crop / planted_on 不再是地块自己的列，而是从茬次推导：优先进行中的那一茬，
+    没有则退回最近一茬（「上次种的是玉米」对农户仍然有用）。这样台账的作物默认值、
+    今日农活的地块带入都不用改。
+    """
+    season_id = record.get("season_id")
+    season_ended_on = record.get("season_ended_on")
+    is_active = season_id is not None and season_ended_on is None
+    return {
+        "is_demo": bool(record.get("is_demo", False)),
+        "id": record["id"],
+        "name": record["name"],
+        "area_mu": float(record["area_mu"]),
+        "soil_type": record["soil_type"],
+        "irrigation": record["irrigation"],
+        "crop": record.get("season_crop") or "",
+        "planted_on": record.get("season_started_on"),
+        "notes": record["notes"],
+        "record_count": int(record.get("record_count") or 0),
+        "open_task_count": int(record.get("open_task_count") or 0),
+        "active_season": (
+            {
+                "id": season_id,
+                "crop": record.get("season_crop") or "",
+                "started_on": record.get("season_started_on"),
+            }
+            if is_active
+            else None
+        ),
+        "season_record_count": int(record.get("season_record_count") or 0) if is_active else 0,
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+    }
+def _insert_plot(
+    conn: sqlite3.Connection, user_id: str, name: str, area_mu: float,
+    soil_type: str, irrigation: str, notes: str,
+
+云寻智慧农业工作台软件 1.0.0    第 32 页 / 共 60 页
+) -> dict[str, Any]:
+    plot_id = uuid.uuid4().hex
+    timestamp = now_iso()
+    conn.execute(
+        """INSERT INTO plots (id, user_id, name, area_mu, soil_type, irrigation, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (plot_id, user_id, name, area_mu, soil_type, irrigation, notes, timestamp, timestamp),
+    )
+    return public_plot(dict(conn.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()))
+def create_plot(
+    user_id: str, name: str, area_mu: float, soil_type: str, irrigation: str, notes: str,
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        return _insert_plot(conn, user_id, name, area_mu, soil_type, irrigation, notes)
+def create_plot_with_first_season(
+    user_id: str, name: str, area_mu: float, soil_type: str, irrigation: str,
+    notes: str, crop: str, started_on: str | None,
+) -> dict[str, Any]:
+    """一个业务操作只有一个提交点；第二次 INSERT 失败时地块也回滚。"""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        plot = _insert_plot(conn, user_id, name, area_mu, soil_type, irrigation, notes)
+        _insert_season(conn, user_id, plot["id"], crop, started_on, "")
+        return plot
+def get_plot(plot_id: str) -> dict[str, Any] | None:
+    return _fetchone("SELECT * FROM plots WHERE id = ? AND deleted_at IS NULL", (plot_id,))
+def list_plots(user_id: str, *, reference_date: str | None = None) -> list[dict[str, Any]]:
+    """地块列表，附带作业记录条数与最近一次打药的安全期状态。
+    安全期状态并进地块列表而不是单开接口：地块页和台账页都要用它，
+    合并后前端只需一次请求、一个数据来源，不必维护两份可能不同步的状态。
+    """
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.*,
+                s.id AS season_id,
+                s.crop AS season_crop,
+                s.started_on AS season_started_on,
+                s.ended_on AS season_ended_on,
+                (
+                    SELECT COUNT(*) FROM farm_records r
+                    WHERE r.plot_id = p.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
+                ) AS record_count,
+                (
+                    SELECT COUNT(*) FROM farm_records r
+                    WHERE r.season_id = s.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
+                ) AS season_record_count,
+                (
+                    SELECT COUNT(*) FROM farm_tasks t
+                    WHERE t.plot_id = p.id AND t.user_id=p.user_id AND t.done_at IS NULL
+                ) AS open_task_count
+            FROM plots p
+
+云寻智慧农业工作台软件 1.0.0    第 33 页 / 共 60 页
+            LEFT JOIN plot_seasons s ON s.id = (
+                SELECT s2.id FROM plot_seasons s2 WHERE s2.plot_id = p.id AND s2.user_id=p.user_id
+                ORDER BY (s2.ended_on IS NULL) DESC, s2.started_on DESC, s2.id DESC LIMIT 1
+            )
+            WHERE p.user_id = ? AND p.deleted_at IS NULL
+            ORDER BY p.updated_at DESC, p.id DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    safety_by_plot = {
+        item["plot_id"]: item
+        for item in list_harvest_safety(
+            user_id,
+            reference_date=reference_date or datetime.now().date().isoformat(),
+        )
+    }
+    plots = []
+    for row in rows:
+        plot = public_plot(dict(row))
+        plot["harvest_safety"] = safety_by_plot.get(plot["id"])
+        plots.append(plot)
+    return plots
+def count_plots(user_id: str) -> int:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM plots WHERE user_id = ? AND deleted_at IS NULL",
+            (user_id,),
+        ).fetchone()
+    return int(row["total"]) if row else 0
+def _update_plot_row(
+    conn: sqlite3.Connection, plot_id: str, name: str, area_mu: float,
+    soil_type: str, irrigation: str, notes: str,
+) -> dict[str, Any]:
+    conn.execute(
+        """UPDATE plots SET name=?, area_mu=?, soil_type=?, irrigation=?, notes=?, updated_at=?
+        WHERE id=? AND deleted_at IS NULL""",
+        (name, area_mu, soil_type, irrigation, notes, now_iso(), plot_id),
+    )
+    row = conn.execute("SELECT * FROM plots WHERE id=? AND deleted_at IS NULL", (plot_id,)).fetchone()
+    if row is None:
+        raise not_found("地块不存在或已移入回收站。")
+    return public_plot(dict(row))
+def update_plot_with_active_season(
+    plot_id: str, user_id: str, name: str, area_mu: float, soil_type: str,
+    irrigation: str, notes: str, crop: str | None, started_on: str | None,
+) -> dict[str, Any]:
+    """兼容旧地块编辑：地块与当前茬次同改同回滚，不使用锁外的当前茬次快照。"""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_plot_reference(conn, user_id, plot_id)
+        plot = _update_plot_row(conn, plot_id, name, area_mu, soil_type, irrigation, notes)
+        if crop:
+
+云寻智慧农业工作台软件 1.0.0    第 34 页 / 共 60 页
+            active = conn.execute("SELECT * FROM plot_seasons WHERE plot_id=? AND user_id=? AND ended_on IS NULL",
+                                  (plot_id, user_id)).fetchone()
+            if active:
+                _update_season_row(conn, active["id"], crop, started_on, None, active["notes"])
+        return plot
+def delete_plot_with_records(
+    plot_id: str, user_id: str | None = None, expected_revision: str | None = None,
+) -> tuple[int, int]:
+    from backend.app.repositories_trash import trash_plot
+    impact = trash_plot(plot_id, user_id, expected_revision)
+    return impact["record_count"], impact["task_count"]
+# backend/app/repositories_seasons.py
+import sqlite3
+import uuid
+from typing import Any
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.errors import conflict
+from backend.app.core.errors import not_found
+from backend.app.core.time import now_iso
+from backend.app.repositories_users import _fetchone
+def _check_plot_reference(conn: sqlite3.Connection, user_id: str, plot_id: str | None) -> None:
+    """调用方持有写锁，防止校验后地块被移入回收站。"""
+    if not plot_id:
+        return
+    plot = conn.execute(
+        "SELECT 1 FROM plots WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+        (plot_id, user_id),
+    ).fetchone()
+    if plot is None:
+        raise conflict("关联地块已变化，请刷新后重新选择。")
+SEASON_VISIBLE = (
+    "EXISTS (SELECT 1 FROM plots p "
+    "WHERE p.id=plot_seasons.plot_id "
+    "AND p.user_id=plot_seasons.user_id AND p.deleted_at IS NULL)"
+)
+def public_season(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "is_demo": bool(record.get("is_demo", False)),
+        "id": record["id"],
+        "plot_id": record["plot_id"],
+        "crop": record["crop"],
+        "started_on": record["started_on"],
+        "ended_on": record["ended_on"],
+        "active": record["ended_on"] is None,
+        "notes": record["notes"],
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+    }
+def _insert_season(
+    conn: sqlite3.Connection, user_id: str, plot_id: str, crop: str,
+    started_on: str | None, notes: str,
+
+云寻智慧农业工作台软件 1.0.0    第 35 页 / 共 60 页
+) -> dict[str, Any]:
+    season_id = uuid.uuid4().hex
+    timestamp = now_iso()
+    _check_plot_reference(conn, user_id, plot_id)
+    try:
+        conn.execute(
+            """INSERT INTO plot_seasons
+                (id, user_id, plot_id, crop, started_on, ended_on, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)""",
+            (season_id, user_id, plot_id, crop, started_on, notes, timestamp, timestamp),
+        )
+    except sqlite3.IntegrityError as exc:
+        if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE and "plot_seasons.plot_id" in str(exc):
+            raise conflict("该地块已有进行中的茬次，请刷新后重试。") from exc
+        raise
+    return public_season(dict(conn.execute("SELECT * FROM plot_seasons WHERE id=?", (season_id,)).fetchone()))
+def create_season(
+    user_id: str, plot_id: str, crop: str, started_on: str | None, notes: str,
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _insert_season(conn, user_id, plot_id, crop, started_on, notes)
+def get_season(season_id: str) -> dict[str, Any] | None:
+    return _fetchone("SELECT * FROM plot_seasons WHERE id = ? AND " + SEASON_VISIBLE, (season_id,))
+def get_active_season(plot_id: str) -> dict[str, Any] | None:
+    """地块进行中的那一茬；部分唯一索引保证最多只有一条。"""
+    return _fetchone(
+        "SELECT * FROM plot_seasons WHERE plot_id = ? AND ended_on IS NULL AND " + SEASON_VISIBLE,
+        (plot_id,),
+    )
+def list_seasons(user_id: str, *, plot_id: str | None = None) -> list[dict[str, Any]]:
+    conditions = ["user_id = ?", SEASON_VISIBLE]
+    params: list[Any] = [user_id]
+    if plot_id:
+        conditions.append("plot_id = ?")
+        params.append(plot_id)
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM plot_seasons WHERE " + " AND ".join(conditions)
+            + " ORDER BY started_on DESC, id DESC",
+            tuple(params),
+        ).fetchall()
+    return [public_season(dict(row)) for row in rows]
+def _validate_season_record_dates(
+    conn: sqlite3.Connection, season_id: str, started_on: str | None, ended_on: str | None,
+) -> None:
+    if started_on and ended_on and ended_on < started_on:
+        raise HTTPException(status_code=422, detail="结束日期不能早于开始日期。")
+    # 不过滤 deleted_at：回收站台账仍保留归茬关系，必须一并保护。
+    impact = conn.execute(
+        """SELECT COUNT(*) AS total, COALESCE(SUM(deleted_at IS NOT NULL), 0) AS trashed
+        FROM farm_records WHERE season_id=? AND
+
+云寻智慧农业工作台软件 1.0.0    第 36 页 / 共 60 页
+            ((? IS NOT NULL AND happened_on<?) OR (? IS NOT NULL AND happened_on>?))""",
+        (season_id, started_on, started_on, ended_on, ended_on),
+    ).fetchone()
+    if impact["total"]:
+        raise conflict(f"修改日期会使 {impact['total']} 条台账超出该茬次范围（含回收站 {impact['trashed']} 条）。"
+                       "请核对台账，保留能够覆盖这些作业日期的茬次起止日期后重试；未修改任何记录。")
+def _update_season_row(
+    conn: sqlite3.Connection, season_id: str, crop: str, started_on: str | None,
+    ended_on: str | None, notes: str,
+) -> dict[str, Any]:
+    current = conn.execute("SELECT * FROM plot_seasons WHERE id=?", (season_id,)).fetchone()
+    if not current:
+        raise not_found("茬次不存在。")
+    _check_plot_reference(conn, current["user_id"], current["plot_id"])
+    _validate_season_record_dates(conn, season_id, started_on, ended_on)
+    try:
+        conn.execute(
+            """UPDATE plot_seasons SET crop=?, started_on=?, ended_on=?, notes=?, updated_at=? WHERE id=?""",
+            (crop, started_on, ended_on, notes, now_iso(), season_id),
+        )
+    except sqlite3.IntegrityError as exc:
+        if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE and "plot_seasons.plot_id" in str(exc):
+            raise conflict("该地块已有进行中的茬次，请刷新后重试。") from exc
+        raise
+    return public_season(dict(conn.execute("SELECT * FROM plot_seasons WHERE id=?", (season_id,)).fetchone()))
+def update_season(
+    season_id: str, crop: str, started_on: str | None, ended_on: str | None, notes: str,
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        return _update_season_row(conn, season_id, crop, started_on, ended_on, notes)
+def delete_season(season_id: str) -> None:
+    """删掉一茬。它的作业记录变回「未归茬」，不连带删除。"""
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM plot_seasons WHERE id=?", (season_id,)).fetchone()
+        if not current:
+            raise not_found("茬次不存在。")
+        _check_plot_reference(conn, current["user_id"], current["plot_id"])
+        if conn.execute(
+            "SELECT 1 FROM farm_records WHERE season_id=? AND deleted_at IS NOT NULL LIMIT 1",
+            (season_id,),
+        ).fetchone():
+            raise conflict("该茬次关联回收站台账，请先恢复或最终删除这些台账。")
+        conn.execute("UPDATE farm_records SET season_id = NULL WHERE season_id = ?", (season_id,))
+        conn.execute("DELETE FROM plot_seasons WHERE id = ?", (season_id,))
+# backend/app/repositories_tasks.py
+import uuid
+from typing import Any
+from backend.app.core.database import get_connection
+from backend.app.core.errors import not_found
+from backend.app.core.time import now_iso
+
+云寻智慧农业工作台软件 1.0.0    第 37 页 / 共 60 页
+from backend.app.repositories_users import _fetchone
+from backend.app.repositories_seasons import _check_plot_reference
+FARM_TASK_SELECT = """
+    SELECT t.*, COALESCE(p.name, '') AS plot_name
+    FROM farm_tasks t
+    LEFT JOIN plots p ON p.id = t.plot_id AND p.user_id=t.user_id
+"""
+def public_farm_task(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "is_demo": bool(record.get("is_demo", False)),
+        "id": record["id"],
+        "plot_id": record["plot_id"],
+        "plot_name": record["plot_name"],
+        "title": record["title"],
+        "due_on": record["due_on"],
+        "done": record["done_at"] is not None,
+        "done_at": record["done_at"],
+        "notes": record["notes"],
+        "created_at": record["created_at"],
+    }
+def create_farm_task(
+    user_id: str,
+    plot_id: str | None,
+    title: str,
+    due_on: str,
+    notes: str,
+) -> dict[str, Any]:
+    task_id = uuid.uuid4().hex
+    created_at = now_iso()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_plot_reference(conn, user_id, plot_id)
+        conn.execute(
+            """
+            INSERT INTO farm_tasks (id, user_id, plot_id, title, due_on, done_at, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            """,
+            (task_id, user_id, plot_id, title, due_on, notes, created_at),
+        )
+        row = conn.execute(FARM_TASK_SELECT + " WHERE t.id = ?", (task_id,)).fetchone()
+    return public_farm_task(dict(row))
+TASK_VISIBLE = (
+    "(t.plot_id IS NULL OR EXISTS ("
+    "SELECT 1 FROM plots p WHERE p.id=t.plot_id "
+    "AND p.user_id=t.user_id AND p.deleted_at IS NULL))"
+)
+def get_farm_task(task_id: str) -> dict[str, Any] | None:
+    return _fetchone(FARM_TASK_SELECT + " WHERE t.id = ? AND " + TASK_VISIBLE, (task_id,))
+def list_open_farm_tasks(user_id: str) -> list[dict[str, Any]]:
+    """未完成待办，按到期日升序；同一到期日再按创建时间保证顺序稳定。"""
+    with get_connection() as conn:
+        rows = conn.execute(
+
+云寻智慧农业工作台软件 1.0.0    第 38 页 / 共 60 页
+            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE
+            + " AND t.done_at IS NULL ORDER BY t.due_on ASC, t.id ASC",
+            (user_id,),
+        ).fetchall()
+    return [public_farm_task(dict(row)) for row in rows]
+def list_recent_done_farm_tasks(user_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE
+            + " AND t.done_at IS NOT NULL ORDER BY t.done_at DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [public_farm_task(dict(row)) for row in rows]
+def update_farm_task(
+    task_id: str,
+    plot_id: str | None,
+    title: str,
+    due_on: str,
+    notes: str,
+    done: bool,
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute(FARM_TASK_SELECT + " WHERE t.id = ? AND " + TASK_VISIBLE, (task_id,)).fetchone()
+        if current is None:
+            raise not_found("待办事项不存在或已被删除。")
+        _check_plot_reference(conn, current["user_id"], plot_id)
+        # 只在完成状态真正变化时改写完成时间，避免每次保存都刷新「完成于」。
+        was_done = current["done_at"] is not None
+        done_at = current["done_at"] if was_done == done else (now_iso() if done else None)
+        conn.execute(
+            """
+            UPDATE farm_tasks
+            SET plot_id = ?, title = ?, due_on = ?, notes = ?, done_at = ?
+            WHERE id = ?
+            """,
+            (plot_id, title, due_on, notes, done_at, task_id),
+        )
+        row = conn.execute(FARM_TASK_SELECT + " WHERE t.id = ?", (task_id,)).fetchone()
+    return public_farm_task(dict(row))
+def delete_farm_task(task_id: str) -> None:
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute(FARM_TASK_SELECT + " WHERE t.id=? AND " + TASK_VISIBLE, (task_id,)).fetchone():
+            raise not_found("待办不存在或所属地块已移入回收站。")
+        conn.execute("DELETE FROM farm_tasks WHERE id = ?", (task_id,))
+# backend/app/repositories_tools.py
+import json
+import uuid
+from datetime import datetime
+from datetime import timedelta
+from typing import Any
+
+云寻智慧农业工作台软件 1.0.0    第 39 页 / 共 60 页
+from backend.app.core.database import get_connection
+from backend.app.core.time import now_iso
+def public_tool_record(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": record["id"],
+        "kind": record["kind"],
+        "crop": record["crop"],
+        "result": record["result"],
+        "mode": record["mode"],
+        "created_at": record["created_at"],
+    }
+def create_tool_record(
+    user_id: str,
+    kind: str,
+    crop: str,
+    payload: dict[str, Any] | None,
+    result: str,
+    mode: str,
+) -> dict[str, Any]:
+    record_id = uuid.uuid4().hex
+    created_at = now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO tool_records (id, user_id, kind, crop, payload, result, mode, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record_id,
+                user_id,
+                kind,
+                crop,
+                json.dumps(payload, ensure_ascii=False) if payload else None,
+                result,
+                mode,
+                created_at,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tool_records WHERE id = ?", (record_id,)).fetchone()
+    return public_tool_record(dict(row))
+def list_tool_records_page(
+    user_id: str,
+    *,
+    kind: str | None = None,
+    limit: int = 20,
+    cursor: tuple[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    conditions = ["user_id = ?"]
+    params: list[Any] = [user_id]
+    if kind:
+        conditions.append("kind = ?")
+        params.append(kind)
+
+云寻智慧农业工作台软件 1.0.0    第 40 页 / 共 60 页
+    if cursor:
+        conditions.append("(created_at < ? OR (created_at = ? AND id < ?))")
+        params.extend([cursor[0], cursor[0], cursor[1]])
+    params.append(limit + 1)
+    where_sql = " AND ".join(conditions)
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tool_records WHERE " + where_sql
+            + " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+    has_more = len(rows) > limit
+    return [public_tool_record(dict(row)) for row in rows[:limit]], has_more
+def count_tool_records_by_kind(user_id: str) -> dict[str, int]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT kind, COUNT(*) AS total
+            FROM tool_records
+            WHERE user_id = ?
+            GROUP BY kind
+            """,
+            (user_id,),
+        ).fetchall()
+    return {str(row["kind"]): int(row["total"]) for row in rows}
+def summarize_tool_records(user_id: str, *, days: int = 14, top_crops: int = 5) -> dict[str, Any]:
+    """近 N 天按日计数与作物 Top K 汇总，供统计面板展示。
+    按本机时区归日，而不是直接切 UTC 时间戳：created_at 存的是 UTC，在东八区
+    早上 8 点前记的建议会被算到前一天。窗口只有十几天，取回来在 Python 里归日
+    的代价可以忽略。窗口起点往前多取一天，覆盖时区偏移造成的边界。
+    """
+    local_today = datetime.now().date()
+    since = (local_today - timedelta(days=days - 1)).isoformat()
+    window_start = (local_today - timedelta(days=days)).isoformat()
+    with get_connection() as conn:
+        stamp_rows = conn.execute(
+            "SELECT created_at FROM tool_records WHERE user_id = ? AND created_at >= ?",
+            (user_id, window_start),
+        ).fetchall()
+        crop_rows = conn.execute(
+            """
+            SELECT crop, COUNT(*) AS total
+            FROM tool_records
+            WHERE user_id = ?
+            GROUP BY crop
+            ORDER BY total DESC, crop ASC
+            LIMIT ?
+            """,
+            (user_id, top_crops),
+        ).fetchall()
+    by_day: dict[str, int] = {}
+    for row in stamp_rows:
+
+云寻智慧农业工作台软件 1.0.0    第 41 页 / 共 60 页
+        try:
+            local_day = datetime.fromisoformat(row["created_at"]).astimezone().date().isoformat()
+        except ValueError:
+            continue
+        if local_day >= since:
+            by_day[local_day] = by_day.get(local_day, 0) + 1
+    return {
+        "since": since,
+        "days": days,
+        "by_day": by_day,
+        "top_crops": [{"crop": str(row["crop"]), "total": int(row["total"])} for row in crop_rows],
+    }
+# backend/app/repositories_users.py
+import sqlite3
+import uuid
+from typing import Any
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.errors import AppError
+from backend.app.core.errors import ErrorCode
+from backend.app.core.errors import conflict
+from backend.app.core.errors import not_found
+from backend.app.core.time import now_iso
+def public_user(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "is_guest": bool(record.get("is_guest", False)),
+        "id": record["id"],
+        "username": record["username"],
+        "display_name": record["display_name"],
+        "created_at": record["created_at"],
+    }
+def _fetchone(query: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(query, params).fetchone()
+    return dict(row) if row else None
+def get_user_by_id(user_id: str) -> dict[str, Any] | None:
+    return _fetchone("SELECT * FROM users WHERE id = ?", (user_id,))
+def get_user_by_username(username: str) -> dict[str, Any] | None:
+    return _fetchone("SELECT * FROM users WHERE username = ?", (username,))
+def create_user(username: str, password_hash: str, display_name: str, *, is_guest: bool = False) -> dict[str, Any]:
+    user_id = uuid.uuid4().hex
+    timestamp = now_iso()
+    with get_connection() as conn:
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (id, username, password_hash, display_name, created_at, updated_at, is_guest)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, username, password_hash, display_name, timestamp, timestamp, int(is_guest)),
+            )
+
+云寻智慧农业工作台软件 1.0.0    第 42 页 / 共 60 页
+        except sqlite3.IntegrityError as exc:
+            # 并发注册可能同时通过用户名预检，最终以数据库唯一约束为准。
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE and "users.username" in str(exc):
+                raise conflict("用户名已存在，请换一个用户名。") from exc
+            raise
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    return dict(row)
+def update_user_profile(user_id: str, display_name: str) -> dict[str, Any]:
+    updated_at = now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE users
+            SET display_name = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (display_name, updated_at, user_id),
+        )
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    return dict(row)
+def upgrade_guest_account(
+    user_id: str, username: str, password_hash: str, display_name: str,
+    token_hash: str, expires_at: str,
+) -> dict[str, Any]:
+    """原地升级及会话替换必须一起提交；不复制或修改业务实体。"""
+    timestamp = now_iso()
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT is_guest FROM users WHERE id=?", (user_id,)).fetchone()
+        if not current:
+            raise not_found("账号不存在。")
+        if not current["is_guest"]:
+            raise AppError(
+                code=ErrorCode.GUEST_ALREADY_UPGRADED,
+                message="账号已经保存，不能重复升级。请使用正式账号登录。",
+                status_code=409,
+            )
+        try:
+            conn.execute("""UPDATE users SET username=?, password_hash=?, display_name=?, is_guest=0, updated_at=?
+                WHERE id=? AND is_guest=1""", (username, password_hash, display_name, timestamp, user_id))
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE and "users.username" in str(exc):
+                raise conflict("用户名已存在，请换一个用户名。") from exc
+            raise
+        conn.execute("DELETE FROM auth_tokens WHERE user_id=?", (user_id,))
+        conn.execute("INSERT INTO auth_tokens (token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)",
+                     (token_hash, user_id, expires_at, timestamp))
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return dict(row)
+def create_auth_token(
+    user_id: str, token_hash: str, expires_at: str, *,
+
+云寻智慧农业工作台软件 1.0.0    第 43 页 / 共 60 页
+    expected_password_hash: str | None = None,
+) -> None:
+    with get_connection() as conn:
+        if expected_password_hash is not None:
+            # 登录校验与插入之间可能发生改密；写锁下复核，防止撤销后补发旧凭据会话。
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row or row["password_hash"] != expected_password_hash:
+                raise HTTPException(401, "登录状态已变化，请使用最新密码重新登录。")
+        conn.execute(
+            """
+            INSERT INTO auth_tokens (token_hash, user_id, expires_at, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (token_hash, user_id, expires_at, now_iso()),
+        )
+def delete_auth_token(token_hash: str) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM auth_tokens WHERE token_hash = ?", (token_hash,))
+def cleanup_expired_tokens() -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM auth_tokens WHERE expires_at < ?", (now_iso(),))
+def get_user_by_token_hash(token_hash: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        token_row = conn.execute(
+            "SELECT * FROM auth_tokens WHERE token_hash = ? AND expires_at >= ?",
+            (token_hash, now_iso()),
+        ).fetchone()
+        if not token_row:
+            return None
+        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (token_row["user_id"],)).fetchone()
+    return dict(user_row) if user_row else None
+# backend/app/repositories_account.py
+"""凭据变更与会话撤销共用 SQLite 写事务；不修改用户 ID 或业务数据。"""
+import secrets
+import sqlite3
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.security import hash_password, hash_recovery_code, verify_password
+from backend.app.core.time import now_iso
+INVALID_RECOVERY = "账号或恢复凭据无效，请核对后重试；无法恢复时请联系部署者。"
+def replace_password_and_revoke_sessions(conn: sqlite3.Connection, user_id: str, password_hash: str) -> None:
+    # 调用者必须持有 BEGIN IMMEDIATE；任一步失败会整体回滚。
+    conn.execute("UPDATE users SET password_hash=?, recovery_code_hash=NULL, updated_at=? WHERE id=?",
+                 (password_hash, now_iso(), user_id))
+    conn.execute("DELETE FROM auth_tokens WHERE user_id=?", (user_id,))
+def manage_credentials(user: dict, current_password: str, *, new_password: str | None = None) -> str | None:
+    code = secrets.token_urlsafe(32) if new_password is None else None
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+
+云寻智慧农业工作台软件 1.0.0    第 44 页 / 共 60 页
+        if not current or current["is_guest"]:
+            raise HTTPException(403, "请先将访客保存为正式账号，再管理密码。")
+        # 拒绝认证后被其他请求改密的旧身份快照。
+        if (
+            not secrets.compare_digest(current["password_hash"], user["password_hash"])
+            or not verify_password(current_password, current["password_hash"])
+        ):
+            raise HTTPException(400, "原密码不正确，或登录状态已变化，请重新登录后重试。")
+        if new_password is not None:
+            if current_password == new_password:
+                raise HTTPException(400, "新密码不能与原密码相同。")
+            replace_password_and_revoke_sessions(conn, user["id"], hash_password(new_password))
+        else:
+            conn.execute("UPDATE users SET recovery_code_hash=?, updated_at=? WHERE id=?",
+                         (hash_recovery_code(code), now_iso(), user["id"]))
+    return code
+def recover_password(username: str, recovery_code: str, new_password: str) -> str:
+    digest = hash_recovery_code(recovery_code.strip())
+    with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM users WHERE username=?", (username.strip().lower(),)).fetchone()
+        expected = current["recovery_code_hash"] if current and current["recovery_code_hash"] else "0" * 64
+        matches = secrets.compare_digest(digest, expected)
+        if not matches or not current or current["is_guest"] or not current["recovery_code_hash"]:
+            raise HTTPException(400, INVALID_RECOVERY)
+        replace_password_and_revoke_sessions(conn, current["id"], hash_password(new_password))
+        user_id = current["id"]
+    return user_id
+# backend/__init__.py
+# Backend package marker.
+# backend/app/__init__.py
+"""云寻后端应用包。"""
+# backend/app/api/deps.py
+from fastapi import Header, HTTPException, Request
+from backend.app.core.security import session_reference
+from backend.app.services.auth import get_current_user_from_header
+def get_client_host(request: Request) -> str:
+    return request.client.host if request.client else "local"
+def get_session_reference(request: Request, authorization: str | None = Header(default=None)) -> str:
+    token = request.cookies.get("yunxun_session")
+    if not token and authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    return session_reference(token) if token else ""
+def get_current_user(request: Request, authorization: str | None = Header(default=None)) -> dict[str, str]:
+    cookie_token = request.cookies.get("yunxun_session")
+    if cookie_token and authorization:
+        cookie_user = get_current_user_from_header(f"Bearer {cookie_token}")
+        bearer_user = get_current_user_from_header(authorization)
+        if cookie_user["id"] != bearer_user["id"]:
+            raise HTTPException(status_code=401, detail="认证身份冲突。")
+        return cookie_user
+
+云寻智慧农业工作台软件 1.0.0    第 45 页 / 共 60 页
+    if cookie_token:
+        return get_current_user_from_header(f"Bearer {cookie_token}")
+    return get_current_user_from_header(authorization)
+# backend/app/api/routes/__init__.py
+from backend.app.api.routes import auth, farm, system, tools
+__all__ = ["auth", "farm", "system", "tools"]
+# backend/app/api/routes/system.py
+from fastapi import APIRouter, Depends
+from backend.app.api.deps import get_current_user, get_session_reference
+from backend.app.core.exceptions import success_payload
+from backend.app.repositories import public_user
+from backend.app.schemas import ProfileUpdateRequest
+from backend.app.services.auth import update_profile
+from backend.app.services.system import build_health_payload, build_liveness_payload, build_readiness_payload
+router = APIRouter(tags=["system"])
+@router.get("/")
+def root_api() -> dict[str, object]:
+    return success_payload(message="云寻智慧农业工作台软件后端已启动。")
+@router.get("/api/health")
+def health_api() -> dict[str, object]:
+    return success_payload(**build_health_payload())
+@router.get("/health")
+def public_health_api() -> dict[str, object]:
+    return success_payload(**build_health_payload())
+@router.get("/health/live")
+async def liveness_api() -> dict[str, object]:
+    # 仅访问内存；独立于等待 SQLite 锁或密码计算的业务线程。
+    return success_payload(**build_liveness_payload())
+@router.get("/health/ready")
+def readiness_api() -> dict[str, object]:
+    return success_payload(**build_readiness_payload())
+@router.get("/api/me")
+def me_api(
+    user: dict[str, str] = Depends(get_current_user),
+    session_id: str = Depends(get_session_reference),
+) -> dict[str, object]:
+    return success_payload(user=public_user(user), session_id=session_id)
+@router.patch("/api/me/profile")
+def profile_api(
+    request: ProfileUpdateRequest,
+    user: dict[str, str] = Depends(get_current_user),
+) -> dict[str, object]:
+    updated_user = update_profile(user["id"], request.display_name)
+    return success_payload(user=updated_user)
+# backend/app/core/audit.py
+import logging
+from typing import Any
+from backend.app.core.request_context import get_request_id
+SENSITIVE_FIELDS = {
+    "password",
+    "password_hash",
+
+云寻智慧农业工作台软件 1.0.0    第 46 页 / 共 60 页
+    "token",
+    "authorization",
+    "api_key",
+    "nonce",
+    "cookie",
+    "headers",
+    "prompt",
+    "response",
+    "image_base64",
+}
+def _format_value(key: str, value: Any) -> str:
+    if key.casefold() in SENSITIVE_FIELDS:
+        return "[redacted]"
+    if value is None:
+        return "none"
+    text = str(value).replace("\n", " ").replace("\r", " ").strip()
+    return text[:160]
+def log_event(logger: logging.Logger, event: str, **fields: Any) -> None:
+    request_id = get_request_id()
+    if request_id:
+        fields.setdefault("request_id", request_id)
+    ordered_fields = " ".join(f"{key}={_format_value(key, value)}" for key, value in sorted(fields.items()))
+    if ordered_fields:
+        logger.info("event=%s %s", event, ordered_fields)
+    else:
+        logger.info("event=%s", event)
+# backend/app/core/backup.py
+from __future__ import annotations
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from backend.app.core.database import SCHEMA_VERSION
+CORE_TABLES = {"users", "auth_tokens"}
+def validate_database(path: Path) -> int:
+    if not path.is_file():
+        raise ValueError(f"数据库文件不存在：{path.name}")
+    try:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("数据库完整性检查失败。")
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.Error as exc:
+        raise ValueError("数据库文件无法打开或已经损坏。") from exc
+    if version not in range(13) and version != SCHEMA_VERSION:
+        raise ValueError(f"数据库 Schema 版本 {version} 高于当前支持版本 {SCHEMA_VERSION}。")
+    if not CORE_TABLES.issubset(tables):
+        raise ValueError("数据库缺少必要数据表。")
+    return version
+
+云寻智慧农业工作台软件 1.0.0    第 47 页 / 共 60 页
+def create_backup(source: Path, backup_dir: Path, *, keep: int = 10) -> Path:
+    validate_database(source)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    destination = backup_dir / f"yunxun-{timestamp}.db"
+    with closing(sqlite3.connect(source)) as source_conn, closing(sqlite3.connect(destination)) as destination_conn:
+        source_conn.backup(destination_conn)
+    validate_database(destination)
+    backups = sorted(backup_dir.glob("yunxun-*.db"), key=lambda item: item.stat().st_mtime, reverse=True)
+    for expired in backups[max(1, keep):]:
+        expired.unlink()
+    return destination
+def restore_backup(current: Path, backup: Path, backup_dir: Path) -> Path:
+    validate_database(backup)
+    safety_backup = create_backup(current, backup_dir)
+    temporary = current.with_suffix(current.suffix + ".restore.tmp")
+    try:
+        temporary.unlink(missing_ok=True)
+        with closing(sqlite3.connect(backup)) as source_conn, closing(sqlite3.connect(temporary)) as destination_conn:
+            source_conn.backup(destination_conn)
+        validate_database(temporary)
+        os.replace(temporary, current)
+        current.with_name(current.name + "-wal").unlink(missing_ok=True)
+        current.with_name(current.name + "-shm").unlink(missing_ok=True)
+        validate_database(current)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return safety_backup
+# backend/app/core/config.py
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from dotenv import load_dotenv
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+load_dotenv(PROJECT_ROOT / ".env")
+def _getenv(name: str, default: str | None = None) -> str | None:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip()
+def _format_bounds(minimum: int | float | None, maximum: int | float | None) -> str:
+    parts: list[str] = []
+    if minimum is not None:
+        parts.append(f"不能小于 {minimum}")
+    if maximum is not None:
+        parts.append(f"不能大于 {maximum}")
+    return "，".join(parts)
+def _parse_int(
+    name: str,
+
+云寻智慧农业工作台软件 1.0.0    第 48 页 / 共 60 页
+    value: str | None,
+    *,
+    default: int,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(value.strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是整数，当前值为 {value!r}。") from exc
+    if minimum is not None and parsed < minimum:
+        raise ValueError(f"{name} 配置无效：{parsed}，{_format_bounds(minimum, maximum)}。")
+    if maximum is not None and parsed > maximum:
+        raise ValueError(f"{name} 配置无效：{parsed}，{_format_bounds(minimum, maximum)}。")
+    return parsed
+def _parse_bool(name: str, value: str | None, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    truthy = {"1", "true", "yes", "y", "on"}
+    falsy = {"0", "false", "no", "n", "off"}
+    if normalized in truthy:
+        return True
+    if normalized in falsy:
+        return False
+    raise ValueError(f"{name} 必须是布尔值，可用 true/false、yes/no、1/0，当前值为 {value!r}。")
+def _parse_csv(name: str, value: str | None, fallback: list[str] | None = None) -> list[str]:
+    fallback = fallback or []
+    if value is None:
+        return fallback
+    items = [item.strip() for item in value.split(",")]
+    normalized: list[str] = []
+    for item in items:
+        if item and item not in normalized:
+            normalized.append(item)
+    return normalized or fallback
+def _parse_optional_str(name: str, value: str | None, *, default: str = "") -> str:
+    if value is None:
+        return default
+    cleaned = value.strip()
+    if "\x00" in cleaned:
+        raise ValueError(f"{name} 不能包含空字符。")
+    return cleaned
+def _resolve_database_path(raw_database_url: str) -> str:
+    if raw_database_url.startswith("sqlite:///"):
+        raw_path = raw_database_url.removeprefix("sqlite:///")
+    else:
+        raw_path = raw_database_url
+    path = Path(raw_path)
+
+云寻智慧农业工作台软件 1.0.0    第 49 页 / 共 60 页
+    if not path.is_absolute():
+        path = PROJECT_ROOT / raw_path
+    return str(path.resolve())
+@dataclass(frozen=True)
+class Settings:
+    app_name: str
+    app_version: str
+    environment: str
+    debug: bool
+    host: str
+    port: int
+    backend_url: str
+    jwt_secret: str
+    database_url: str
+    db_path: str
+    allowed_origins_raw: str
+    cors_methods_raw: str
+    cors_headers_raw: str
+    requests_per_minute: int
+    token_hours: int
+    log_level: str = "INFO"
+    cookie_secure: bool = False
+    cookie_same_site: str = "lax"
+    auth_requests_per_minute: int = 20
+    auth_window_seconds: int = 60
+    @property
+    def allowed_origins(self) -> list[str]:
+        # 浏览器把主机名转为小写，CORS 中间件按字符串精确匹配。
+        return [origin.lower() for origin in _parse_csv(
+            "YUNXUN_ALLOWED_ORIGINS",
+            self.allowed_origins_raw,
+            [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:5174",
+                "http://127.0.0.1:5174",
+                "http://localhost:4173",
+                "http://127.0.0.1:4173",
+                "http://localhost:8501",
+                "http://127.0.0.1:8501",
+            ],
+        )]
+    @property
+    def cors_methods(self) -> list[str]:
+        methods = _parse_csv(
+            "YUNXUN_CORS_METHODS", self.cors_methods_raw,
+            ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        )
+        return [method.upper() for method in methods]
+    @property
+    def cors_headers(self) -> list[str]:
+
+云寻智慧农业工作台软件 1.0.0    第 50 页 / 共 60 页
+        headers = _parse_csv(
+            "YUNXUN_CORS_HEADERS",
+            self.cors_headers_raw,
+            ["Authorization", "Content-Type", "X-CSRF-Token"],
+        )
+        if "X-CSRF-Token" not in headers:
+            headers.append("X-CSRF-Token")
+        return headers
+    @property
+    def docs_enabled(self) -> bool:
+        return self.debug or self.environment != "production"
+    @property
+    def normalized_log_level(self) -> str:
+        level = self.log_level.strip().upper()
+        allowed = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        if level not in allowed:
+            raise ValueError(f"YUNXUN_LOG_LEVEL 只能是 {', '.join(sorted(allowed))}，当前值为 {self.log_level!r}。")
+        return level
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() == "production"
+def validate_startup_settings(settings: Settings) -> None:
+    if not settings.jwt_secret.strip():
+        raise ValueError("YUNXUN_JWT_SECRET 不能为空。")
+    if settings.is_production:
+        if settings.jwt_secret == "change-me-in-production" or len(settings.jwt_secret) < 32:
+            raise ValueError("生产环境的 YUNXUN_JWT_SECRET 必须是至少 32 字符的随机值。")
+        if settings.debug:
+            raise ValueError("生产环境禁止启用 YUNXUN_DEBUG。")
+        if not settings.allowed_origins or "*" in settings.allowed_origins:
+            raise ValueError("生产环境必须配置明确的 YUNXUN_ALLOWED_ORIGINS，禁止使用通配符。")
+        if not settings.cookie_secure:
+            raise ValueError("生产环境必须启用 YUNXUN_COOKIE_SECURE。")
+    settings.normalized_log_level
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    default_database_path = PROJECT_ROOT / "backend" / "yunxun.db"
+    port = _parse_int(
+        "YUNXUN_PORT", _getenv("YUNXUN_PORT", _getenv("PORT", "8001")),
+        default=8001, minimum=1, maximum=65535,
+    )
+    token_hours = _parse_int(
+        "YUNXUN_TOKEN_EXPIRE_HOURS", _getenv("YUNXUN_TOKEN_EXPIRE_HOURS"),
+        default=168, minimum=1, maximum=24 * 365,
+    )
+    database_url = _getenv("YUNXUN_DATABASE_URL") or f"sqlite:///{default_database_path}"
+    return Settings(
+        app_name=_parse_optional_str("YUNXUN_APP_NAME", _getenv("YUNXUN_APP_NAME"), default="云寻智慧农业工作台软件"),
+        app_version=_parse_optional_str("YUNXUN_APP_VERSION", _getenv("YUNXUN_APP_VERSION"), default="1.0.0"),
+        environment=_parse_optional_str("YUNXUN_ENV", _getenv("YUNXUN_ENV"), default="development"),
+        debug=_parse_bool("YUNXUN_DEBUG", _getenv("YUNXUN_DEBUG"), default=False),
+
+云寻智慧农业工作台软件 1.0.0    第 51 页 / 共 60 页
+        host=_parse_optional_str("YUNXUN_HOST", _getenv("YUNXUN_HOST"), default="0.0.0.0"),
+        port=port,
+        backend_url=_parse_optional_str(
+            "YUNXUN_BACKEND_URL", _getenv("YUNXUN_BACKEND_URL"), default=f"http://127.0.0.1:{port}"
+        ),
+        jwt_secret=_parse_optional_str(
+            "YUNXUN_JWT_SECRET", _getenv("YUNXUN_JWT_SECRET"), default="change-me-in-production"
+        ),
+        database_url=database_url,
+        db_path=_resolve_database_path(_getenv("YUNXUN_DB_PATH") or database_url),
+        allowed_origins_raw=_getenv("YUNXUN_ALLOWED_ORIGINS", ""),
+        cors_methods_raw=_getenv("YUNXUN_CORS_METHODS", "GET,POST,PATCH,DELETE,OPTIONS"),
+        cors_headers_raw=_getenv(
+            "YUNXUN_CORS_HEADERS",
+            "Authorization,Content-Type,X-CSRF-Token",
+        ),
+        requests_per_minute=_parse_int(
+            "YUNXUN_REQUESTS_PER_MINUTE", _getenv("YUNXUN_REQUESTS_PER_MINUTE"),
+            default=20, minimum=1, maximum=600,
+        ),
+        auth_requests_per_minute=_parse_int(
+            "YUNXUN_AUTH_REQUESTS_PER_MINUTE", _getenv("YUNXUN_AUTH_REQUESTS_PER_MINUTE"),
+            default=20, minimum=1, maximum=2000,
+        ),
+        auth_window_seconds=_parse_int(
+            "YUNXUN_AUTH_WINDOW_SECONDS", _getenv("YUNXUN_AUTH_WINDOW_SECONDS"),
+            default=60, minimum=1, maximum=3600,
+        ),
+        token_hours=token_hours,
+        log_level=_parse_optional_str("YUNXUN_LOG_LEVEL", _getenv("YUNXUN_LOG_LEVEL"), default="INFO"),
+        cookie_secure=_parse_bool("YUNXUN_COOKIE_SECURE", _getenv("YUNXUN_COOKIE_SECURE"), default=False),
+        cookie_same_site=_parse_optional_str(
+            "YUNXUN_COOKIE_SAME_SITE", _getenv("YUNXUN_COOKIE_SAME_SITE"), default="lax"
+        ).lower(),
+    )
+# backend/app/core/csrf.py
+import secrets
+from fastapi import HTTPException, Request
+CSRF_COOKIE_NAME = "yunxun_csrf"
+CSRF_HEADER_NAME = "X-CSRF-Token"
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+def create_csrf_token() -> str:
+    return secrets.token_urlsafe(32)
+def validate_csrf_request(request: Request) -> None:
+    if request.method in SAFE_METHODS or request.url.path.startswith("/health"):
+        return
+    # Bearer 用于 CLI 与迁移期调试；浏览器 Cookie 会话才需要 CSRF 防护。
+    if request.headers.get("authorization", "").startswith("Bearer ") or not request.cookies.get("yunxun_session"):
+        return
+    cookie_token = request.cookies.get(CSRF_COOKIE_NAME)
+    header_token = request.headers.get(CSRF_HEADER_NAME)
+
+云寻智慧农业工作台软件 1.0.0    第 52 页 / 共 60 页
+    if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
+        raise HTTPException(status_code=403, detail="CSRF 验证失败，请刷新页面后重试。")
+# backend/app/core/errors.py
+from __future__ import annotations
+from fastapi import HTTPException
+class ErrorCode:
+    AUTH_REQUIRED = "AUTH_REQUIRED"
+    GUEST_ALREADY_UPGRADED = "GUEST_ALREADY_UPGRADED"
+    CONFLICT = "CONFLICT"
+    NOT_FOUND = "NOT_FOUND"
+    BAD_REQUEST = "BAD_REQUEST"
+    RATE_LIMITED = "RATE_LIMITED"
+class AppError(HTTPException):
+    """客户端按 code 区分业务错误，message 用于展示。"""
+    code: str = ErrorCode.BAD_REQUEST
+    def __init__(self, *, code: str, message: str, status_code: int) -> None:
+        super().__init__(status_code=status_code, detail=message)
+        self.code = code
+        self.message = message
+def rate_limited(retry_after: int) -> AppError:
+    error = AppError(
+        code=ErrorCode.RATE_LIMITED,
+        message=f"请求太频繁了，请 {retry_after} 秒后再试。",
+        status_code=429,
+    )
+    error.headers = {"Retry-After": str(retry_after)}
+    return error
+def conflict(message: str) -> AppError:
+    return AppError(code=ErrorCode.CONFLICT, message=message, status_code=409)
+def not_found(message: str = "资源不存在或已被删除。") -> AppError:
+    return AppError(code=ErrorCode.NOT_FOUND, message=message, status_code=404)
+# backend/app/core/exceptions.py
+import logging
+from typing import Any
+from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+logger = logging.getLogger("yunxun.backend")
+def success_payload(**payload: Any) -> dict[str, Any]:
+    return {"success": True, **payload}
+def error_response(message: str, status_code: int, *, code: str | None = None) -> JSONResponse:
+    """构造统一的错误响应。
+    ``code`` 仅在 ``AppError``（或显式传入）时出现，普通错误载荷保持
+    ``{"success": False, "error": message}`` 的历史结构，确保向后兼容。
+    """
+    body: dict[str, Any] = {"success": False, "error": message}
+    if code:
+        body["code"] = code
+    return JSONResponse(status_code=status_code, content=body)
+async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+    detail = exc.detail if isinstance(exc.detail, str) else "请求处理失败。"
+
+云寻智慧农业工作台软件 1.0.0    第 53 页 / 共 60 页
+    # AppError 是 HTTPException 的子类，统一在这里暴露稳定的 code 字段。
+    code = getattr(exc, "code", None)
+    response = error_response(detail, exc.status_code, code=code)
+    if exc.headers:
+        response.headers.update(exc.headers)
+    return response
+async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    first_error = exc.errors()[0] if exc.errors() else {}
+    field_name = ".".join(str(item) for item in first_error.get("loc", [])[1:]) or "参数"
+    message = first_error.get("msg", "参数格式不正确。")
+    return error_response(f"{field_name}: {message}", 422)
+async def unexpected_exception_handler(_: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled application error", exc_info=exc)
+    return error_response("服务暂时不可用，请稍后重试。", 500)
+# backend/app/core/pagination.py
+"""分页工具。
+列表接口统一使用基于游标（cursor）的翻页方式：把上一页最后一条记录的
+``(created_at, id)`` 编码成一个不透明字符串交给客户端，下一页请求带回来
+即可继续向后读取。相比页码分页，游标分页在数据持续写入时不会出现重复或
+漏读。
+"""
+from __future__ import annotations
+import base64
+import json
+def encode_cursor(created_at: str, item_id: str) -> str:
+    raw = json.dumps([created_at, item_id], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+def decode_cursor(value: str) -> tuple[str, str]:
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        created_at, item_id = json.loads(raw)
+        if not isinstance(created_at, str) or not isinstance(item_id, str) or not created_at or not item_id:
+            raise ValueError
+        return created_at, item_id
+    except (ValueError, TypeError) as exc:
+        raise ValueError("cursor 无效。") from exc
+# backend/app/core/rate_limit.py
+import time
+from collections import deque
+from dataclasses import dataclass
+from threading import RLock
+from typing import Callable, Deque
+from backend.app.core.errors import rate_limited
+TimeProvider = Callable[[], float]
+@dataclass
+class RateLimitBucket:
+    attempts: Deque[float]
+    window_seconds: float
+    def prune(self, now: float) -> None:
+        while self.attempts and now - self.attempts[0] >= self.window_seconds:
+            self.attempts.popleft()
+
+云寻智慧农业工作台软件 1.0.0    第 54 页 / 共 60 页
+    def reset_after(self, now: float) -> float:
+        if not self.attempts:
+            return 0.0
+        return max(0.0, self.window_seconds - (now - self.attempts[0]))
+class InMemoryRateLimiter:
+    def __init__(self, time_provider: TimeProvider | None = None) -> None:
+        self._time_provider = time_provider or time.monotonic
+        self._buckets: dict[str, RateLimitBucket] = {}
+        self._lock = RLock()
+    def check(self, key: str, limit: int, window_seconds: float = 60.0) -> int:
+        self._validate_request(key, limit, window_seconds)
+        with self._lock:
+            now = self._time_provider()
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = RateLimitBucket(attempts=deque(), window_seconds=window_seconds)
+                self._buckets[key] = bucket
+            else:
+                bucket.window_seconds = window_seconds
+            bucket.prune(now)
+            if len(bucket.attempts) >= limit:
+                reset_after = bucket.reset_after(now)
+                raise rate_limited(max(1, int(reset_after)))
+            bucket.attempts.append(now)
+            return max(0, limit - len(bucket.attempts))
+    def cleanup(self) -> int:
+        with self._lock:
+            now = self._time_provider()
+            removed_keys: list[str] = []
+            for key, bucket in self._buckets.items():
+                bucket.prune(now)
+                if not bucket.attempts:
+                    removed_keys.append(key)
+            for key in removed_keys:
+                self._buckets.pop(key, None)
+            return len(removed_keys)
+    def reset(self, key: str | None = None) -> bool:
+        with self._lock:
+            if key is None:
+                had_entries = bool(self._buckets)
+                self._buckets.clear()
+                return had_entries
+            return self._buckets.pop(key, None) is not None
+    def snapshot(self) -> dict[str, list[float]]:
+        with self._lock:
+            return {key: list(bucket.attempts) for key, bucket in self._buckets.items()}
+    @staticmethod
+    def _validate_request(key: str, limit: int, window_seconds: float) -> None:
+        if not key or not key.strip():
+            raise ValueError("rate limit key 不能为空。")
+        if limit <= 0:
+
+云寻智慧农业工作台软件 1.0.0    第 55 页 / 共 60 页
+            raise ValueError("rate limit limit 必须大于 0。")
+        if window_seconds <= 0:
+            raise ValueError("rate limit window_seconds 必须大于 0。")
+# backend/app/core/request_context.py
+from __future__ import annotations
+import re
+import uuid
+from contextvars import ContextVar
+_REQUEST_ID = ContextVar("request_id", default="")
+_SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
+def normalize_request_id(value: str | None) -> str:
+    candidate = (value or "").strip()
+    return candidate if _SAFE_REQUEST_ID.fullmatch(candidate) else uuid.uuid4().hex
+def set_request_id(value: str):
+    return _REQUEST_ID.set(value)
+def reset_request_id(token) -> None:
+    _REQUEST_ID.reset(token)
+def get_request_id() -> str:
+    return _REQUEST_ID.get()
+# backend/app/core/runtime_status.py
+import logging
+from typing import Any
+from backend.app.core.config import Settings
+def build_runtime_warnings(settings: Settings) -> list[str]:
+    warnings: list[str] = []
+    if settings.jwt_secret == "change-me-in-production":
+        warnings.append("本机安全设置未完成（仍在使用默认密钥），正式启用前请联系部署人员。")
+    if not settings.allowed_origins_raw.strip():
+        warnings.append("本机安全设置未完成（未指定允许访问的来源），局域网访问前请联系部署人员。")
+    return warnings
+def build_runtime_status(settings: Settings) -> dict[str, Any]:
+    return {
+        "app_name": settings.app_name,
+        "app_version": settings.app_version,
+        "environment": settings.environment,
+        "debug": settings.debug,
+        "host": settings.host,
+        "port": settings.port,
+        "backend_url": settings.backend_url,
+        "database_path": settings.db_path,
+        "allowed_origins": settings.allowed_origins,
+        "requests_per_minute": settings.requests_per_minute,
+        "token_hours": settings.token_hours,
+        "warnings": build_runtime_warnings(settings),
+    }
+def log_runtime_status(logger: logging.Logger, settings: Settings) -> None:
+    status = build_runtime_status(settings)
+    # 变量名只留在日志里给部署的人看，界面上给的是人能读的提示。
+    for name, configured in (("YUNXUN_JWT_SECRET", settings.jwt_secret != "change-me-in-production"),
+                             ("YUNXUN_ALLOWED_ORIGINS", bool(settings.allowed_origins_raw.strip()))):
+        if not configured:
+
+云寻智慧农业工作台软件 1.0.0    第 56 页 / 共 60 页
+            logger.warning("Runtime config gap: %s is not set for production use.", name)
+    logger.info(
+        "Runtime status: environment=%s debug=%s host=%s port=%s database=%s origins=%s",
+        status["environment"],
+        status["debug"],
+        status["host"],
+        status["port"],
+        status["database_path"],
+        ",".join(status["allowed_origins"]),
+    )
+    for warning in status["warnings"]:
+        logger.warning("Runtime warning: %s", warning)
+# backend/app/core/schema_legacy.py
+import sqlite3
+import uuid
+from backend.app.core.time import now_iso
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+def has_current_markers(conn: sqlite3.Connection, tables: set[str]) -> bool:
+    # 这些标志用于跳过已完成的迁移，不是整库结构校验。
+    return (
+        "farm_tasks" in tables
+        and "is_demo" in _columns(conn, "plot_seasons")
+        and "deleted_at" in _columns(conn, "farm_records")
+    )
+def upgrade(conn: sqlite3.Connection, tables: set[str], baseline: tuple[str, ...]) -> None:
+    for table in ("chat_messages", "chat_sessions", "idempotency_requests", "user_model_credentials"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    if "preferred_model" in _columns(conn, "users"):
+        conn.execute("ALTER TABLE users DROP COLUMN preferred_model")
+    if "auth_tokens" in tables and "token_hash" not in _columns(conn, "auth_tokens"):
+        conn.execute("DROP TABLE auth_tokens")
+    old_tools = conn.execute("SELECT sql FROM sqlite_master WHERE name='tool_records' AND type='table'").fetchone()
+    rebuild_tools = old_tools and "CHECK" in old_tools[0].upper()
+    if rebuild_tools:
+        conn.execute("ALTER TABLE tool_records RENAME TO legacy_tool_records")
+    for statement in baseline:
+        conn.execute(statement)
+    if rebuild_tools:
+        columns = "id, user_id, kind, crop, payload, result, mode, created_at"
+        conn.execute(f"INSERT INTO tool_records ({columns}) SELECT {columns} FROM legacy_tool_records")
+        conn.execute("DROP TABLE legacy_tool_records")
+    _add_legacy_columns(conn)
+    if "crop" in _columns(conn, "plots"):
+        _migrate_plot_crops(conn)
+def _add_legacy_columns(conn: sqlite3.Connection) -> None:
+    flag = "INTEGER NOT NULL DEFAULT 0"
+    for table, additions in {
+        "users": (("is_guest", flag), ("onboarding_skipped", flag), ("recovery_code_hash", "TEXT")),
+        "plots": (("is_demo", flag), ("deleted_at", "TEXT")),
+        "farm_records": (("material", "TEXT"), ("safe_days", "INTEGER"), ("yield_kg", "REAL"),
+
+云寻智慧农业工作台软件 1.0.0    第 57 页 / 共 60 页
+                         ("unit_price", "REAL"), ("season_id", "TEXT"), ("is_demo", flag), ("deleted_at", "TEXT")),
+        "plot_seasons": (("is_demo", flag),),
+        "farm_tasks": (("is_demo", flag),),
+    }.items():
+        existing = _columns(conn, table)
+        for column, definition in additions:
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+def _migrate_plot_crops(conn: sqlite3.Connection) -> None:
+    # 旧台账只关联地块。有作物的地块建第一茬，再把原台账关联到它。
+    timestamp = now_iso()
+    rows = conn.execute("SELECT id, user_id, crop, planted_on FROM plots").fetchall()
+    for plot_id, user_id, crop, planted_on in rows:
+        if not (crop or "").strip():
+            continue
+        season_id = uuid.uuid4().hex
+        conn.execute(
+            """
+            INSERT INTO plot_seasons
+                (id, user_id, plot_id, crop, started_on, ended_on, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, NULL, '', ?, ?)
+            """,
+            (season_id, user_id, plot_id, crop.strip(), planted_on, timestamp, timestamp),
+        )
+        conn.execute("UPDATE farm_records SET season_id = ? WHERE plot_id = ?", (season_id, plot_id))
+    conn.execute("ALTER TABLE plots DROP COLUMN crop")
+    conn.execute("ALTER TABLE plots DROP COLUMN planted_on")
+# backend/app/core/security.py
+import hashlib
+import hmac
+import secrets
+from backend.app.core.config import get_settings
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt_value = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_value.encode("utf-8"), 120000)
+    return f"{salt_value}${digest.hex()}"
+def verify_password(password: str, password_hash: str) -> bool:
+    salt, _ = password_hash.split("$", 1)
+    return secrets.compare_digest(hash_password(password, salt), password_hash)
+def hash_recovery_code(code: str) -> str:
+    # 256 位随机凭据无需慢密码哈希；独立域避免与会话摘要混用。
+    return hashlib.sha256(b"yunxun:recovery:v1:" + code.encode("utf-8")).hexdigest()
+def create_token() -> str:
+    return secrets.token_urlsafe(32)
+def hash_auth_token(raw_token: str) -> str:
+    secret = get_settings().jwt_secret.encode("utf-8")
+    return hmac.new(secret, raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+def session_reference(raw_token: str) -> str:
+    # 仅用于绑定退出意图，不能用作 Bearer 或数据库中的认证摘要。
+    secret = get_settings().jwt_secret.encode("utf-8")
+    return hmac.new(secret, b"yunxun:logout:v1:" + raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+云寻智慧农业工作台软件 1.0.0    第 58 页 / 共 60 页
+def safe_fingerprint(value: str) -> str:
+    secret = get_settings().jwt_secret.encode("utf-8")
+    return hmac.new(secret, value.encode("utf-8"), hashlib.sha256).hexdigest()[:12]
+# backend/app/core/time.py
+"""共享 UTC 时间工具，不依赖数据库或 repository。"""
+from datetime import datetime, timezone
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+def now_iso() -> str:
+    return now_utc().isoformat(timespec="seconds")
+# backend/app/repositories.py
+import json
+import sqlite3
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any
+from fastapi import HTTPException
+from backend.app.core.database import get_connection
+from backend.app.core.errors import AppError, ErrorCode, conflict, not_found
+from backend.app.core.time import now_iso, now_utc  # 保留原导入入口的兼容性。
+from backend.app.repositories_economics import (
+    _economics_row,
+    list_farm_record_years,
+    list_harvest_safety,
+    read_economics_summary,
+    summarize_farm_economics,
+)
+from backend.app.repositories_plots import (
+    _insert_plot,
+    _update_plot_row,
+    count_plots,
+    create_plot,
+    create_plot_with_first_season,
+    delete_plot_with_records,
+    get_plot,
+    list_plots,
+    public_plot,
+    update_plot_with_active_season,
+)
+from backend.app.repositories_records import (
+    ECONOMICS_SCOPES,
+    FARM_RECORD_SELECT,
+    RECORD_VISIBLE,
+    _farm_record_conditions,
+    _resolve_record_season,
+    add_days,
+    count_farm_records,
+    create_farm_record,
+    delete_farm_record,
+    export_farm_records,
+    get_farm_record,
+
+云寻智慧农业工作台软件 1.0.0    第 59 页 / 共 60 页
+    list_farm_records_page,
+    public_farm_record,
+    update_farm_record,
+)
+from backend.app.repositories_seasons import (
+    SEASON_VISIBLE,
+    _check_plot_reference,
+    _insert_season,
+    _update_season_row,
+    _validate_season_record_dates,
+    create_season,
+    delete_season,
+    get_active_season,
+    get_season,
+    list_seasons,
+    public_season,
+    update_season,
+)
+from backend.app.repositories_tasks import (
+    FARM_TASK_SELECT,
+    TASK_VISIBLE,
+    create_farm_task,
+    delete_farm_task,
+    get_farm_task,
+    list_open_farm_tasks,
+    list_recent_done_farm_tasks,
+    public_farm_task,
+    update_farm_task,
+)
+from backend.app.repositories_tools import (
+    count_tool_records_by_kind,
+    create_tool_record,
+    list_tool_records_page,
+    public_tool_record,
+    summarize_tool_records,
+)
+from backend.app.repositories_users import (
+    _fetchone,
+    cleanup_expired_tokens,
+    create_auth_token,
+    create_user,
+    delete_auth_token,
+    get_user_by_id,
+    get_user_by_token_hash,
+    get_user_by_username,
+    public_user,
+    update_user_profile,
+    upgrade_guest_account,
+)
+# backend/app/services/system.py
+import sqlite3
+
+云寻智慧农业工作台软件 1.0.0    第 60 页 / 共 60 页
+from pathlib import Path
+from backend.app.core.config import get_settings
+from backend.app.core.database import SCHEMA_VERSION, get_connection
+from backend.app.core.backup import CORE_TABLES
+from backend.app.core.request_context import get_request_id
+from backend.app.core.runtime_status import build_runtime_status
+def build_health_payload() -> dict[str, object]:
+    status = build_runtime_status(get_settings())
+    return {
+        "app_name": status["app_name"],
+        "app_version": status["app_version"],
+        "environment": status["environment"],
+        "backend_url": status["backend_url"],
+        "requests_per_minute": status["requests_per_minute"],
+        "debug": status["debug"],
+        "database_path": Path(str(status["database_path"])).name,
+        "allowed_origins": status["allowed_origins"],
+        "warnings": status["warnings"],
+    }
+def build_liveness_payload() -> dict[str, object]:
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "environment": settings.environment,
+        "request_id": get_request_id(),
+    }
+def build_readiness_payload() -> dict[str, object]:
+    settings = get_settings()
+    database = check_database_ready()
+    checks = {
+        "application": True,
+        "database": database["ready"],
+        "schema_version": database["schema_version"],
+    }
+    return {
+        "status": "ready" if checks["application"] and database["ready"] else "degraded",
+        "checks": checks,
+        "database": Path(settings.db_path).name,
+        "warnings": build_runtime_status(settings)["warnings"],
+        "request_id": get_request_id(),
+    }
+def check_database_ready() -> dict[str, object]:
+    try:
+        with get_connection() as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    except (OSError, sqlite3.Error):
+        return {"ready": False, "schema_version": None}
+    return {"ready": version == SCHEMA_VERSION and CORE_TABLES.issubset(tables), "schema_version": version}

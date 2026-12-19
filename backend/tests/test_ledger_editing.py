@@ -70,6 +70,18 @@ class LedgerEditingTestCase(unittest.TestCase):
         self.assertEqual(rows[self.season["id"]]["record_count"], 1)
         self.assertEqual(rows[second["id"]]["record_count"], 0)
 
+    def test_written_crop_survives_assignment_and_explicit_unassignment(self):
+        record = self.create(crop="甜玉米")
+        self.assertEqual((record["season_id"], record["crop"]), (self.season["id"], "甜玉米"))
+
+        season_id = self.season["id"]
+        for selected in (None, season_id):
+            with self.subTest(season_id=selected):
+                response = self.edit(record, crop="甜玉米", season_id=selected)
+                self.assertEqual(response.status_code, 200, response.text)
+                stored = get_farm_record(record["id"])
+                self.assertEqual((stored["season_id"], stored["crop"]), (selected, "甜玉米"))
+
     def test_move_record_between_owned_plots_updates_counts_and_totals(self):
         target = make_plot(self.user_id, name="西田", crop="大豆", started_on="2026-01-01")
         season = get_active_season(target["id"])

@@ -9,7 +9,9 @@ from fastapi import HTTPException
 from backend.app.core.audit import log_event
 from backend.app.core.config import get_settings
 from backend.app.core.time import now_utc
-from backend.app.core.security import create_token, hash_auth_token, hash_password, verify_password, session_reference
+from backend.app.core.security import (
+    create_token, hash_auth_token, hash_password, verify_password, session_reference,
+)
 from backend.app.repositories import (
     cleanup_expired_tokens,
     create_auth_token,
@@ -28,7 +30,9 @@ USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 logger = logging.getLogger("yunxun.backend.auth")
 
 
-def register_user(username: str, password: str, display_name: str, *, is_guest: bool = False) -> dict[str, str | dict]:
+def register_user(
+    username: str, password: str, display_name: str, *, is_guest: bool = False,
+) -> dict[str, str | dict]:
     normalized_username = username.strip().lower()
     normalized_display_name = display_name.strip()
 

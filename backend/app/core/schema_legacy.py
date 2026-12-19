@@ -8,6 +8,15 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def has_current_markers(conn: sqlite3.Connection, tables: set[str]) -> bool:
+    # 这些标志用于跳过已完成的迁移，不是整库结构校验。
+    return (
+        "farm_tasks" in tables
+        and "is_demo" in _columns(conn, "plot_seasons")
+        and "deleted_at" in _columns(conn, "farm_records")
+    )
+
+
 def upgrade(conn: sqlite3.Connection, tables: set[str], baseline: tuple[str, ...]) -> None:
     for table in ("chat_messages", "chat_sessions", "idempotency_requests", "user_model_credentials"):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
@@ -25,6 +34,12 @@ def upgrade(conn: sqlite3.Connection, tables: set[str], baseline: tuple[str, ...
         columns = "id, user_id, kind, crop, payload, result, mode, created_at"
         conn.execute(f"INSERT INTO tool_records ({columns}) SELECT {columns} FROM legacy_tool_records")
         conn.execute("DROP TABLE legacy_tool_records")
+    _add_legacy_columns(conn)
+    if "crop" in _columns(conn, "plots"):
+        _migrate_plot_crops(conn)
+
+
+def _add_legacy_columns(conn: sqlite3.Connection) -> None:
     flag = "INTEGER NOT NULL DEFAULT 0"
     for table, additions in {
         "users": (("is_guest", flag), ("onboarding_skipped", flag), ("recovery_code_hash", "TEXT")),
@@ -38,23 +53,24 @@ def upgrade(conn: sqlite3.Connection, tables: set[str], baseline: tuple[str, ...
         for column, definition in additions:
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-    plot_columns = _columns(conn, "plots")
-    if "crop" in plot_columns:
-        timestamp = now_iso()
-        rows = conn.execute("SELECT id, user_id, crop, planted_on FROM plots").fetchall()
-        for row in rows:
-            plot_id, user_id, crop, planted_on = row[0], row[1], row[2], row[3]
-            if not (crop or "").strip():
-                continue
-            season_id = uuid.uuid4().hex
-            conn.execute(
-                """
-                INSERT INTO plot_seasons
-                    (id, user_id, plot_id, crop, started_on, ended_on, notes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, NULL, '', ?, ?)
-                """,
-                (season_id, user_id, plot_id, crop.strip(), planted_on, timestamp, timestamp),
-            )
-            conn.execute("UPDATE farm_records SET season_id = ? WHERE plot_id = ?", (season_id, plot_id))
-        conn.execute("ALTER TABLE plots DROP COLUMN crop")
-        conn.execute("ALTER TABLE plots DROP COLUMN planted_on")
+
+
+def _migrate_plot_crops(conn: sqlite3.Connection) -> None:
+    # 旧台账只关联地块。有作物的地块建第一茬，再把原台账关联到它。
+    timestamp = now_iso()
+    rows = conn.execute("SELECT id, user_id, crop, planted_on FROM plots").fetchall()
+    for plot_id, user_id, crop, planted_on in rows:
+        if not (crop or "").strip():
+            continue
+        season_id = uuid.uuid4().hex
+        conn.execute(
+            """
+            INSERT INTO plot_seasons
+                (id, user_id, plot_id, crop, started_on, ended_on, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, NULL, '', ?, ?)
+            """,
+            (season_id, user_id, plot_id, crop.strip(), planted_on, timestamp, timestamp),
+        )
+        conn.execute("UPDATE farm_records SET season_id = ? WHERE plot_id = ?", (season_id, plot_id))
+    conn.execute("ALTER TABLE plots DROP COLUMN crop")
+    conn.execute("ALTER TABLE plots DROP COLUMN planted_on")

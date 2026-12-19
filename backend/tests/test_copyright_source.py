@@ -11,6 +11,7 @@ from scripts.count_source_lines import (
     calculate_statistics,
     collect_source_files,
     generate_materials,
+    page_boundaries,
 )
 
 
@@ -32,12 +33,15 @@ class CopyrightSourceMaterialTests(unittest.TestCase):
 
     def test_boundary_pages_cover_business_modules_and_leave_styles_in_the_middle(self) -> None:
         offset = 0
-        business = {"接口数据模型", "业务路由", "业务服务", "业务数据访问", "业务组件", "前端主页面"}
-        windows = ((1, 30 * LINES_PER_PAGE),
-                   ((self.statistics.total_pages - 30) * LINES_PER_PAGE + 1, self.statistics.total_lines))
+        business = {"业务服务", "业务数据访问", "业务组件", "前端主页面"}
+        ends = page_boundaries(self.statistics)
+        windows = ((1, ends[29]), (ends[-31] + 1, ends[-1]))
+        first_window_files = set()
         counts = [0, 0]
         for item in self.source_files:
             end = offset + item.line_count
+            if end <= windows[0][1]:
+                first_window_files.add(item.relative_path.as_posix())
             if item.path.suffix == ".css":
                 self.assertGreaterEqual(offset, 1600)
                 self.assertGreaterEqual(self.statistics.total_lines - end, 1600)
@@ -45,6 +49,10 @@ class CopyrightSourceMaterialTests(unittest.TestCase):
                 for index, (first, last) in enumerate(windows):
                     counts[index] += max(0, min(end, last) - max(offset + 1, first) + 1)
             offset = end
+        self.assertTrue({
+            "backend/app/repositories_records.py", "backend/app/repositories_trash.py",
+            "backend/app/repositories_economics.py", "backend/app/services/farm.py",
+        }.issubset(first_window_files))
         for count in counts:
             self.assertGreaterEqual(count, 1200)
 
@@ -63,10 +71,8 @@ class CopyrightSourceMaterialTests(unittest.TestCase):
                     lines[0],
                     f"{SOFTWARE_FULL_NAME} {SOFTWARE_VERSION}    第 {page_number} 页 / 共 {self.statistics.total_pages} 页",
                 )
-                if page_number < self.statistics.total_pages:
-                    self.assertEqual(len(lines[1:]), LINES_PER_PAGE)
-                else:
-                    self.assertLessEqual(len(lines[1:]), LINES_PER_PAGE)
+                self.assertGreaterEqual(len(lines[1:]), LINES_PER_PAGE)
+                self.assertLessEqual(len(lines[1:]), LINES_PER_PAGE + 1)
 
             manifest = manifest_path.read_text(encoding="utf-8")
             self.assertIn(f"软件全称：{SOFTWARE_FULL_NAME}", manifest)

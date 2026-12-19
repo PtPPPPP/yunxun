@@ -38,7 +38,10 @@ def readiness_api() -> dict[str, object]:
 
 
 @router.get("/api/me")
-def me_api(user: dict[str, str] = Depends(get_current_user), session_id: str = Depends(get_session_reference)) -> dict[str, object]:
+def me_api(
+    user: dict[str, str] = Depends(get_current_user),
+    session_id: str = Depends(get_session_reference),
+) -> dict[str, object]:
     return success_payload(user=public_user(user), session_id=session_id)
 
 

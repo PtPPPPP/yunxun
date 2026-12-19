@@ -21,7 +21,11 @@ def _check_plot_reference(conn: sqlite3.Connection, user_id: str, plot_id: str |
         raise conflict("关联地块已变化，请刷新后重新选择。")
 
 
-SEASON_VISIBLE = "EXISTS (SELECT 1 FROM plots p WHERE p.id=plot_seasons.plot_id AND p.user_id=plot_seasons.user_id AND p.deleted_at IS NULL)"
+SEASON_VISIBLE = (
+    "EXISTS (SELECT 1 FROM plots p "
+    "WHERE p.id=plot_seasons.plot_id "
+    "AND p.user_id=plot_seasons.user_id AND p.deleted_at IS NULL)"
+)
 
 
 def public_season(record: dict[str, Any]) -> dict[str, Any]:
@@ -149,7 +153,10 @@ def delete_season(season_id: str) -> None:
         if not current:
             raise not_found("茬次不存在。")
         _check_plot_reference(conn, current["user_id"], current["plot_id"])
-        if conn.execute("SELECT 1 FROM farm_records WHERE season_id=? AND deleted_at IS NOT NULL LIMIT 1", (season_id,)).fetchone():
+        if conn.execute(
+            "SELECT 1 FROM farm_records WHERE season_id=? AND deleted_at IS NOT NULL LIMIT 1",
+            (season_id,),
+        ).fetchone():
             raise conflict("该茬次关联回收站台账，请先恢复或最终删除这些台账。")
         conn.execute("UPDATE farm_records SET season_id = NULL WHERE season_id = ?", (season_id,))
         conn.execute("DELETE FROM plot_seasons WHERE id = ?", (season_id,))

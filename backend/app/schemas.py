@@ -13,15 +13,13 @@ def validate_iso_date(value: str) -> str:
 IsoDate = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(validate_iso_date)]
 
 
-class RegisterRequest(BaseModel):
-    username: str = Field(..., min_length=3, max_length=32)
-    password: str = Field(..., min_length=4, max_length=64)
-    display_name: str = Field(..., min_length=1, max_length=32)
-
-
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=32)
     password: str = Field(..., min_length=4, max_length=64)
+
+
+class RegisterRequest(LoginRequest):
+    display_name: str = Field(..., min_length=1, max_length=32)
 
 
 class LogoutRequest(BaseModel):
@@ -89,27 +87,43 @@ class PlotCreateRequest(PlotBaseRequest):
 
 
 class PlotUpdateRequest(PlotBaseRequest):
-    """地块整体替换。作物与日期属于茬次，改茬走 /api/seasons。
-
-    仍然接受这两个可选字段以兼容旧界面：给了就改当前茬次。
-    """
+    """旧版地块表单仍可用 crop 和 planted_on 更新当前茬次。"""
 
     crop: str | None = Field(None, min_length=1, max_length=20)
     planted_on: IsoDate | None = None
 
 
-class SeasonCreateRequest(BaseModel):
+class SeasonFields(BaseModel):
+    crop: str = Field(..., min_length=1, max_length=20)
+    started_on: IsoDate | None = None
+    notes: str = Field("", max_length=300)
+
+
+class SeasonCreateRequest(SeasonFields):
     plot_id: str = Field(..., min_length=1, max_length=64)
-    crop: str = Field(..., min_length=1, max_length=20)
-    started_on: IsoDate | None = None
-    notes: str = Field("", max_length=300)
 
 
-class SeasonUpdateRequest(BaseModel):
-    crop: str = Field(..., min_length=1, max_length=20)
-    started_on: IsoDate | None = None
+class SeasonUpdateRequest(SeasonFields):
     ended_on: IsoDate | None = None
-    notes: str = Field("", max_length=300)
+
+
+class EconomicsFilters(BaseModel):
+    plot_id: str | None = Field(None, max_length=64, description="按地块筛选。")
+    season_id: str | None = Field(None, max_length=64, description="茬次 ID；unassigned 表示未归茬。")
+    year: int | None = Field(None, ge=1, le=9999, description="按作业日期所属年份筛选。")
+    data_scope: str = Field("all", max_length=16, description="all、real 或 demo，按记录来源筛选。")
+
+
+class FarmRecordFilters(EconomicsFilters):
+    kind: str | None = Field(None, max_length=16, description="按作业类型筛选。")
+    date_from: IsoDate | None = None
+    date_to: IsoDate | None = None
+    economics_scope: str = Field("all", max_length=32, description="收支或待补录明细类型。")
+
+
+class FarmRecordPage(FarmRecordFilters):
+    limit: int = Field(20, ge=1, le=100, description="每页数量。")
+    cursor: str | None = Field(None, max_length=512, description="分页游标。")
 
 
 class FarmRecordCreateRequest(BaseModel):

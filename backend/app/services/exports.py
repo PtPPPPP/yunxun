@@ -79,43 +79,76 @@ def export_filename(title: str, user_id: str, filters: dict[str, Any]) -> str:
     return re.sub(r'[<>:"/\\|?*]', "_", name).strip(". ") + ".csv"
 
 
+RECORD_HEADERS = [
+    "地块", "作业作物", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "作业日期", "作业类型",
+    "投入品", "用量（原填写内容及单位）", "费用（元）", "采收产量（公斤）", "采收单价（元/公斤）",
+    "已记录收入（元）", "登记间隔期（天）", "说明", "记录来源",
+]
+
+
+def _record_row(record: dict[str, Any]) -> list[Any]:
+    kind = record["kind"]
+    yield_kg = record["yield_kg"] if kind == "采收" else None
+    price = record["unit_price"] if kind == "采收" else None
+    income = yield_kg * price if yield_kg is not None and price is not None else None
+    if record["season_crop"] is not None:
+        assignment = "已归茬"
+    elif record["season_id"]:
+        assignment = "茬次关联不可用"
+    else:
+        assignment = "未归茬"
+
+    return [
+        record["plot_name"], record["crop"], record["season_crop"], assignment,
+        record["season_started_on"], record["season_ended_on"], record["happened_on"], kind,
+        record["material"] if kind in {"施肥", "打药"} else None, record["quantity"], record["cost"],
+        yield_kg, price, income, record["safe_days"] if kind == "打药" else None,
+        record["detail"], "演示记录" if record["is_demo"] else "真实记录",
+    ]
+
+
 def export_user_records(user_id: str, **filters: Any) -> Response:
     validate_farm_record_filters(user_id, **{key: value for key, value in filters.items()
         if key in {"plot_id", "season_id", "date_from", "date_to", "economics_scope", "data_scope"}})
     filename = export_filename("农事台账", user_id, filters)
     records = export_farm_records(user_id, **filters)
-    def rows():
-        for record in records:
-            harvest, spray = record["kind"] == "采收", record["kind"] == "打药"
-            complete = harvest and record["yield_kg"] is not None and record["unit_price"] is not None
-            yield_kg, price = record["yield_kg"], record["unit_price"]
-            assignment = "已归茬" if record["season_crop"] is not None else "茬次关联不可用" if record["season_id"] else "未归茬"
-            yield [record["plot_name"], record["crop"], record["season_crop"], assignment,
-                record["season_started_on"], record["season_ended_on"], record["happened_on"], record["kind"],
-                record["material"] if record["kind"] in {"施肥", "打药"} else None, record["quantity"], record["cost"],
-                yield_kg if harvest else None, price if harvest else None,
-                yield_kg * price if complete else None, record["safe_days"] if spray else None,
-                record["detail"], "演示记录" if record["is_demo"] else "真实记录"]
-    return csv_response(filename, ["地块", "作业作物", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "作业日期", "作业类型",
-        "投入品", "用量（原填写内容及单位）", "费用（元）", "采收产量（公斤）", "采收单价（元/公斤）", "已记录收入（元）", "登记间隔期（天）", "说明", "记录来源"], rows())
+    return csv_response(filename, RECORD_HEADERS, (_record_row(record) for record in records))
+
+
+ECONOMICS_HEADERS = [
+    "地块", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "当前登记面积（亩）", "记录次数",
+    "已记录支出（元）", "已记录产量（公斤）", "已记录收入（元）", "已记录收支差额（元）",
+    "亩均支出（元/亩）", "亩均产量（公斤/亩）", "亩均收入（元/亩）", "亩均收支差额（元/亩）",
+    "费用未填（条）", "采收待补录（条）", "费用已填（条）", "完整采收（条）", "产量已填（条）",
+    "作业年份", "年度口径", "统计数据来源", "核算说明",
+]
+
+
+def _economics_row(row: dict[str, Any], year: int | str, source: str) -> list[Any]:
+    # 有记录却一笔也没填时留空；空茬次沿用汇总值 0。
+    cost_missing = row["recorded_cost_count"] == 0 and row["missing_cost_count"] > 0
+    income_missing = row["complete_harvest_count"] == 0 and row["incomplete_harvest_count"] > 0
+    yield_missing = row["recorded_yield_count"] == 0 and row["incomplete_harvest_count"] > 0
+    return [
+        row["plot_name"], row["crop"], "已归茬" if row["season_id"] else "未归茬",
+        row["started_on"], row["ended_on"], row["area_mu"], row["record_count"],
+        None if cost_missing else row["total_cost"],
+        None if yield_missing else row["total_yield_kg"],
+        None if income_missing else row["total_revenue"],
+        row["net_revenue"],
+        None if cost_missing else row["cost_per_mu"],
+        None if yield_missing else row["yield_per_mu"],
+        None if income_missing else row["revenue_per_mu"],
+        row["net_per_mu"], row["missing_cost_count"], row["incomplete_harvest_count"],
+        row["recorded_cost_count"], row["complete_harvest_count"], row["recorded_yield_count"],
+        year, "按作业日期", source, ACCOUNTING_NOTE,
+    ]
 
 
 def export_user_economics(user_id: str, **filters: Any) -> Response:
     result = summarize_user_farm_economics(user_id, **filters)
     filename = export_filename("每茬收支汇总", user_id, filters)
-    def rows():
-        for row in result["plots"]:
-            cost_missing = row["recorded_cost_count"] == 0 and row["missing_cost_count"] > 0
-            income_missing = row["complete_harvest_count"] == 0 and row["incomplete_harvest_count"] > 0
-            yield_missing = row["recorded_yield_count"] == 0 and row["incomplete_harvest_count"] > 0
-            yield [row["plot_name"], row["crop"], "已归茬" if row["season_id"] else "未归茬", row["started_on"], row["ended_on"],
-                row["area_mu"], row["record_count"], None if cost_missing else row["total_cost"],
-                None if yield_missing else row["total_yield_kg"], None if income_missing else row["total_revenue"], row["net_revenue"],
-                None if cost_missing else row["cost_per_mu"], None if yield_missing else row["yield_per_mu"],
-                None if income_missing else row["revenue_per_mu"], row["net_per_mu"], row["missing_cost_count"], row["incomplete_harvest_count"],
-                row["recorded_cost_count"], row["complete_harvest_count"], row["recorded_yield_count"],
-                filters.get("year") or "全部年份", "按作业日期", SOURCES[filters.get("data_scope", "all")], ACCOUNTING_NOTE]
-    return csv_response(filename, ["地块", "茬次作物", "归茬情况", "茬次开始日期", "茬次结束日期", "当前登记面积（亩）", "记录次数",
-        "已记录支出（元）", "已记录产量（公斤）", "已记录收入（元）", "已记录收支差额（元）", "亩均支出（元/亩）", "亩均产量（公斤/亩）",
-        "亩均收入（元/亩）", "亩均收支差额（元/亩）", "费用未填（条）", "采收待补录（条）", "费用已填（条）", "完整采收（条）", "产量已填（条）",
-        "作业年份", "年度口径", "统计数据来源", "核算说明"], rows())
+    year = filters.get("year") or "全部年份"
+    source = SOURCES[filters.get("data_scope", "all")]
+    rows = (_economics_row(row, year, source) for row in result["plots"])
+    return csv_response(filename, ECONOMICS_HEADERS, rows)

@@ -25,12 +25,11 @@ from backend.app.repositories import (
     get_plot,
     get_season,
     list_farm_records_page,
-    list_farm_record_years,
     list_open_farm_tasks,
     list_plots,
     list_recent_done_farm_tasks,
     list_seasons,
-    summarize_farm_economics,
+    read_economics_summary,
     update_farm_record,
     update_farm_task,
     update_plot_with_active_season,
@@ -69,6 +68,7 @@ def require_season_owner(season_id: str, user_id: str) -> dict[str, Any]:
 
 
 def list_user_seasons(user_id: str, *, plot_id: str | None = None) -> list[dict[str, Any]]:
+    """服务层统一入口，当前为薄转发；路由只依赖 service 层，不直接调仓储。"""
     return list_seasons(user_id, plot_id=plot_id)
 
 
@@ -150,6 +150,7 @@ def delete_user_season(season_id: str, user_id: str, client_host: str) -> None:
 
 
 def list_user_plots(user_id: str, *, today: str | None = None) -> list[dict[str, Any]]:
+    """服务层统一入口，当前为薄转发；路由只依赖 service 层，不直接调仓储。"""
     return list_plots(user_id, reference_date=today)
 
 
@@ -221,7 +222,9 @@ def update_user_plot(
     return plot
 
 
-def delete_user_plot(plot_id: str, user_id: str, client_host: str, expected_revision: str | None = None) -> tuple[int, int]:
+def delete_user_plot(
+    plot_id: str, user_id: str, client_host: str, expected_revision: str | None = None,
+) -> tuple[int, int]:
     """地块移入回收站，子项继承可见性；保留原响应计数字段。"""
     require_plot_owner(plot_id, user_id)
     removed_records, removed_tasks = delete_plot_with_records(plot_id, user_id, expected_revision)
@@ -389,17 +392,15 @@ def summarize_user_farm_records(user_id: str) -> dict[str, int]:
 
 
 def summarize_user_farm_economics(
-    user_id: str, *, plot_id: str | None = None, season_id: str | None = None, year: int | None = None, data_scope: str = "all",
+    user_id: str, *, plot_id: str | None = None, season_id: str | None = None,
+    year: int | None = None, data_scope: str = "all",
 ) -> dict[str, Any]:
     if plot_id:
         require_plot_owner(plot_id, user_id)
     _validate_record_season_filter(user_id, plot_id, season_id)
     validate_data_scope(data_scope)
-    return {
-        "plots": summarize_farm_economics(user_id, plot_id=plot_id, season_id=season_id, year=year, data_scope=data_scope),
-        "available_years": list_farm_record_years(user_id, data_scope),
-        "year_basis": "happened_on",
-    }
+    return read_economics_summary(user_id, plot_id=plot_id, season_id=season_id,
+                                  year=year, data_scope=data_scope)
 
 
 def validate_data_scope(data_scope: str) -> None:

@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -159,6 +160,53 @@ class OnboardingTestCase(unittest.TestCase):
         self.load()
         self.assertEqual(len(self.plots()), 2)
         self.assertTrue(any(row["id"] == record["id"] for row in self.records()))
+
+    def test_archived_real_record_can_be_restored_after_clearing_demo(self):
+        self.load()
+        plot = self.plots()[0]
+        season = plot["active_season"]
+        record = self.create_record(plot, happened_on=season["started_on"], season_id=season["id"])
+        self.assertEqual(self.client.delete(f"/api/farm-records/{record['id']}").status_code, 200)
+
+        cleared = self.clear()
+        self.assertEqual(cleared["retained"], {"plots": 1, "plot_seasons": 1})
+        self.assertFalse(cleared["onboarding"]["record_done"])
+        self.assertEqual(cleared["onboarding"]["demo_count"], 0)
+        restored = self.client.post(f"/api/trash/records/{record['id']}/restore")
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(self.records(), [record])
+        self.assertTrue(self.state()["record_done"])
+
+    def test_hidden_plot_does_not_hide_unassigned_demo_task(self):
+        self.load()
+        plot_id = self.plots()[0]["id"]
+        task = self.client.get("/api/farm-tasks").json()["tasks"][0]
+        self.assertEqual(self.client.patch(f"/api/farm-tasks/{task['id']}", json={
+            "plot_id": None, "title": task["title"], "due_on": task["due_on"],
+        }).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/plots/{plot_id}").status_code, 200)
+        state = self.state()
+        self.assertEqual(state["demo_count"], 1)
+        self.assertTrue(state["demo_loaded"])
+        self.assertTrue(self.load()["already_loaded"])
+        self.assertEqual(self.client.delete("/api/demo-data").status_code, 409)
+        self.assertEqual(self.state(), state)
+
+    def test_failure_resetting_loaded_flag_rolls_back_removals_and_retained_flags(self):
+        self.load()
+        plot = self.plots()[0]
+        season = plot["active_season"]
+        self.create_record(plot, happened_on=season["started_on"], season_id=season["id"])
+        before = self.state(), self.plots(), self.records()
+        with get_connection() as conn:
+            conn.execute("""CREATE TRIGGER fail_demo_reset BEFORE UPDATE OF loaded ON demo_data_state
+                            BEGIN SELECT RAISE(ABORT, 'demo reset failed'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "demo reset failed"):
+            clear_demo_data(self.current_id)
+        self.assertEqual((self.state(), self.plots(), self.records()), before)
+        with get_connection() as conn:
+            conn.execute("DROP TRIGGER fail_demo_reset")
+        self.assertEqual(self.clear()["retained"], {"plots": 1, "plot_seasons": 1})
 
     def test_real_task_and_new_season_on_demo_plot_are_preserved(self):
         self.load()

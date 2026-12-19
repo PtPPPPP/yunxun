@@ -79,11 +79,13 @@ def _resolve_record_season(
         return season
     if not auto_select_season:
         return None
+    # 补录按作业日归茬。命中第二条时就需要农户选择。
     matches = conn.execute(
         """SELECT * FROM plot_seasons
            WHERE user_id = ? AND plot_id = ?
              AND (started_on IS NULL OR started_on <= ?)
-             AND (ended_on IS NULL OR ended_on >= ?)""",
+             AND (ended_on IS NULL OR ended_on >= ?)
+           LIMIT 2""",
         (user_id, plot_id, happened_on, happened_on),
     ).fetchall()
     if not matches:
@@ -91,6 +93,16 @@ def _resolve_record_season(
     if len(matches) > 1 or not matches[0]["started_on"]:
         raise HTTPException(status_code=422, detail="无法按日期唯一确定茬次，请选择具体茬次或明确选择未归茬。")
     return matches[0]
+
+
+def _record_season_and_crop(
+    conn: sqlite3.Connection, user_id: str, plot_id: str, *,
+    happened_on: str, season_id: str | None, auto_select_season: bool, crop: str,
+) -> tuple[str | None, str]:
+    season = _resolve_record_season(conn, user_id, plot_id, season_id, happened_on, auto_select_season)
+    if season is None:
+        return None, crop or ""
+    return season["id"], crop or season["crop"]
 
 
 def create_farm_record(
@@ -114,9 +126,10 @@ def create_farm_record(
     created_at = now_iso()
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        season = _resolve_record_season(conn, user_id, plot_id, season_id, happened_on, auto_select_season)
-        season_id = season["id"] if season else None
-        crop = crop or (season["crop"] if season else "")
+        season_id, crop = _record_season_and_crop(
+            conn, user_id, plot_id, happened_on=happened_on, season_id=season_id,
+            auto_select_season=auto_select_season, crop=crop,
+        )
         conn.execute(
             """
             INSERT INTO farm_records
@@ -141,7 +154,11 @@ def create_farm_record(
     return public_farm_record(dict(row))
 
 
-RECORD_VISIBLE = "r.deleted_at IS NULL AND EXISTS (SELECT 1 FROM plots p WHERE p.id=r.plot_id AND p.user_id=r.user_id AND p.deleted_at IS NULL)"
+RECORD_VISIBLE = (
+    "r.deleted_at IS NULL AND EXISTS ("
+    "SELECT 1 FROM plots p WHERE p.id=r.plot_id "
+    "AND p.user_id=r.user_id AND p.deleted_at IS NULL)"
+)
 
 
 def get_farm_record(record_id: str) -> dict[str, Any] | None:
@@ -154,14 +171,16 @@ def update_farm_record(record_id: str, user_id: str, **values: Any) -> dict[str,
                "cost", "material", "safe_days", "yield_kg", "unit_price")
     with get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        season = _resolve_record_season(conn, user_id, values["plot_id"], values["season_id"],
-                                        values["happened_on"], values.get("auto_select_season", False))
-        values["season_id"] = season["id"] if season else None
-        values["crop"] = values["crop"] or (season["crop"] if season else "")
+        values["season_id"], values["crop"] = _record_season_and_crop(
+            conn, user_id, values["plot_id"], happened_on=values["happened_on"],
+            season_id=values["season_id"], auto_select_season=values.get("auto_select_season", False),
+            crop=values["crop"],
+        )
         try:
             result = conn.execute(
                 "UPDATE farm_records SET " + ", ".join(f"{column} = ?" for column in columns)
-                + " WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM plots p WHERE p.id=farm_records.plot_id AND p.deleted_at IS NULL)",
+                + " WHERE id = ? AND user_id = ? AND deleted_at IS NULL "
+                + "AND EXISTS (SELECT 1 FROM plots p WHERE p.id=farm_records.plot_id AND p.deleted_at IS NULL)",
                 tuple(values[column] for column in columns) + (record_id, user_id),
             )
         except sqlite3.IntegrityError as exc:
@@ -261,11 +280,15 @@ def export_farm_records(user_id: str, **filters: Any) -> list[dict[str, Any]]:
             FROM farm_records r
             JOIN plots p ON p.id=r.plot_id AND p.user_id=r.user_id
             LEFT JOIN plot_seasons s ON s.id=r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id
-            WHERE """ + " AND ".join(conditions) + " ORDER BY r.happened_on DESC, r.id DESC", tuple(params)).fetchall()
+            WHERE """ + " AND ".join(conditions)
+            + " ORDER BY r.happened_on DESC, r.id DESC", tuple(params)).fetchall()
     return [dict(row) for row in rows]
 
 
 def count_farm_records(user_id: str) -> int:
     with get_connection() as conn:
-        row = conn.execute("SELECT COUNT(*) AS total FROM farm_records r WHERE r.user_id = ? AND " + RECORD_VISIBLE, (user_id,)).fetchone()
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM farm_records r WHERE r.user_id = ? AND " + RECORD_VISIBLE,
+            (user_id,),
+        ).fetchone()
     return int(row["total"]) if row else 0

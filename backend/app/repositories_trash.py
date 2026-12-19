@@ -16,15 +16,26 @@ def _owned(conn, table, entity_id, user_id):
 
 
 def _impact(conn, plot):
-    rows = {}
-    for table, fields in (("plot_seasons", "id,updated_at"), ("farm_records", "id,deleted_at"), ("farm_tasks", "id,done_at")):
-        rows[table] = conn.execute(f"SELECT {fields} FROM {table} WHERE plot_id=? AND user_id=? ORDER BY id", (plot["id"], plot["user_id"])).fetchall()
-    revision = hashlib.sha256(json.dumps([plot["id"], plot["deleted_at"], plot["updated_at"],
-        *[[tuple(row) for row in rows[table]] for table in rows]], ensure_ascii=True).encode()).hexdigest()
-    return {"season_count": len(rows["plot_seasons"]), "record_count": len(rows["farm_records"]),
-        "trashed_record_count": sum(row["deleted_at"] is not None for row in rows["farm_records"]),
-        "task_count": len(rows["farm_tasks"]), "open_task_count": sum(row["done_at"] is None for row in rows["farm_tasks"]),
-        "revision": revision}
+    def child_states(table, columns):
+        cursor = conn.execute(
+            f"SELECT {columns} FROM {table} WHERE plot_id=? AND user_id=? ORDER BY id",
+            (plot["id"], plot["user_id"]),
+        )
+        return [tuple(row) for row in cursor]
+
+    seasons = child_states("plot_seasons", "id, updated_at")
+    records = child_states("farm_records", "id, deleted_at")
+    tasks = child_states("farm_tasks", "id, done_at")
+    # 确认页带回的是这组有序数据的摘要；同样的条数也可能对应不同的资料。
+    state = [plot["id"], plot["deleted_at"], plot["updated_at"], seasons, records, tasks]
+    return {
+        "season_count": len(seasons),
+        "record_count": len(records),
+        "trashed_record_count": sum(deleted_at is not None for _, deleted_at in records),
+        "task_count": len(tasks),
+        "open_task_count": sum(done_at is None for _, done_at in tasks),
+        "revision": hashlib.sha256(json.dumps(state, ensure_ascii=True).encode()).hexdigest(),
+    }
 
 
 def _check_revision(expected, actual):
@@ -38,7 +49,10 @@ def _record_revision(record):
 
 def _check_plot_links(conn, plot):
     for table in ("plot_seasons", "farm_records", "farm_tasks"):
-        if conn.execute(f"SELECT 1 FROM {table} WHERE plot_id=? AND user_id<>? LIMIT 1", (plot["id"], plot["user_id"])).fetchone():
+        if conn.execute(
+            f"SELECT 1 FROM {table} WHERE plot_id=? AND user_id<>? LIMIT 1",
+            (plot["id"], plot["user_id"]),
+        ).fetchone():
             raise conflict("地块关联资料的归属异常，未修改数据，请联系部署者核对。")
     if conn.execute("""SELECT 1 FROM farm_records r JOIN plot_seasons s ON s.id=r.season_id
         WHERE s.plot_id=? AND (r.plot_id<>s.plot_id OR r.user_id<>s.user_id) LIMIT 1""", (plot["id"],)).fetchone():
@@ -64,7 +78,10 @@ def trash_plot(plot_id: str, user_id: str | None, expected_revision: str | None 
         impact = _impact(conn, plot)
         if expected_revision is not None:
             _check_revision(expected_revision, impact["revision"])
-        conn.execute("UPDATE plots SET deleted_at=? WHERE id=?", (now_utc().isoformat(timespec="microseconds"), plot_id))
+        conn.execute(
+            "UPDATE plots SET deleted_at=? WHERE id=?",
+            (now_utc().isoformat(timespec="microseconds"), plot_id),
+        )
     return impact
 
 
@@ -75,20 +92,71 @@ def trash_record(record_id: str, user_id: str | None) -> None:
         plot = _owned(conn, "plots", record["plot_id"], record["user_id"])
         if record["deleted_at"] is not None or plot["deleted_at"] is not None:
             raise not_found("台账或所属地块已移入回收站。")
-        conn.execute("UPDATE farm_records SET deleted_at=? WHERE id=?", (now_utc().isoformat(timespec="microseconds"), record_id))
+        conn.execute(
+            "UPDATE farm_records SET deleted_at=? WHERE id=?",
+            (now_utc().isoformat(timespec="microseconds"), record_id),
+        )
 
 
 def list_trash(user_id: str) -> dict:
     with get_connection() as conn:
         conn.execute("BEGIN")
-        plots = conn.execute("SELECT * FROM plots WHERE user_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC,id DESC", (user_id,)).fetchall()
+        plots = conn.execute(
+            "SELECT * FROM plots WHERE user_id=? AND deleted_at IS NOT NULL "
+            "ORDER BY deleted_at DESC,id DESC",
+            (user_id,),
+        ).fetchall()
         records = conn.execute("""SELECT r.*,p.name AS plot_name,p.deleted_at AS parent_deleted_at
             FROM farm_records r JOIN plots p ON p.id=r.plot_id AND p.user_id=r.user_id
-            WHERE r.user_id=? AND r.deleted_at IS NOT NULL ORDER BY r.deleted_at DESC,r.id DESC""", (user_id,)).fetchall()
-        return {"plots": [{"id": row["id"], "name": row["name"], "is_demo": bool(row["is_demo"]), "deleted_at": row["deleted_at"], **_impact(conn, row)} for row in plots],
-            "records": [{key: row[key] for key in ("id", "plot_id", "plot_name", "kind", "happened_on", "deleted_at", "parent_deleted_at")}
-                        | {"is_demo": bool(row["is_demo"]), "revision": _record_revision(row)} for row in records],
-            "retention": "保留至你主动最终删除；当前没有自动清理。"}
+            WHERE r.user_id=? AND r.deleted_at IS NOT NULL
+              ORDER BY r.deleted_at DESC,r.id DESC""", (user_id,)).fetchall()
+        return {
+            "plots": [
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "is_demo": bool(row["is_demo"]),
+                    "deleted_at": row["deleted_at"],
+                    **_impact(conn, row),
+                }
+                for row in plots
+            ],
+            "records": [
+                {
+                    key: row[key]
+                    for key in (
+                        "id", "plot_id", "plot_name", "kind", "happened_on",
+                        "deleted_at", "parent_deleted_at",
+                    )
+                }
+                | {"is_demo": bool(row["is_demo"]), "revision": _record_revision(row)}
+                for row in records
+            ],
+            "retention": "保留至你主动最终删除；当前没有自动清理。",
+        }
+
+
+def _check_plot_restore(conn, plot):
+    _check_plot_links(conn, plot)
+    # 单独删除的台账仍留在回收站，等恢复台账时再核对它的茬次。
+    missing_season = conn.execute(
+        """SELECT 1 FROM farm_records r
+           WHERE r.plot_id=? AND r.deleted_at IS NULL AND r.season_id IS NOT NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM plot_seasons s
+                 WHERE s.id=r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id
+             )
+           LIMIT 1""",
+        (plot["id"],),
+    ).fetchone()
+    if missing_season:
+        raise conflict("台账茬次关联异常，未恢复数据，请联系部署者核对。")
+    active_count = conn.execute(
+        "SELECT COUNT(*) FROM plot_seasons WHERE plot_id=? AND ended_on IS NULL",
+        (plot["id"],),
+    ).fetchone()[0]
+    if active_count > 1:
+        raise conflict("检测到多个进行中茬次，未恢复或覆盖数据；请联系部署者核对后再试。")
 
 
 def restore_plot(plot_id: str, user_id: str) -> bool:
@@ -97,18 +165,27 @@ def restore_plot(plot_id: str, user_id: str) -> bool:
         plot = _owned(conn, "plots", plot_id, user_id)
         if plot["deleted_at"] is None:
             return False
-        _check_plot_links(conn, plot)
-        if conn.execute("""SELECT 1 FROM farm_records r WHERE r.plot_id=? AND r.deleted_at IS NULL AND r.season_id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM plot_seasons s WHERE s.id=r.season_id AND s.plot_id=r.plot_id AND s.user_id=r.user_id) LIMIT 1""", (plot_id,)).fetchone():
-            raise conflict("台账茬次关联异常，未恢复数据，请联系部署者核对。")
-        active = conn.execute("SELECT COUNT(*) FROM plot_seasons WHERE plot_id=? AND ended_on IS NULL", (plot_id,)).fetchone()[0]
-        if active > 1:
-            raise conflict("检测到多个进行中茬次，未恢复或覆盖数据；请联系部署者核对后再试。")
+        _check_plot_restore(conn, plot)
         try:
             conn.execute("UPDATE plots SET deleted_at=NULL WHERE id=?", (plot_id,))
         except sqlite3.IntegrityError as exc:
             raise conflict("恢复遇到数据约束冲突，未覆盖现有资料，请核对后重试。") from exc
     return True
+
+
+def _check_record_restore_season(conn, record):
+    if not record["season_id"]:
+        return
+    season = conn.execute(
+        """SELECT started_on, ended_on FROM plot_seasons
+           WHERE id=? AND plot_id=? AND user_id=?""",
+        (record["season_id"], record["plot_id"], record["user_id"]),
+    ).fetchone()
+    if season is None:
+        raise conflict("所属茬次关联已变化，未恢复台账，请先核对茬次资料。")
+    day = record["happened_on"]
+    if (season["started_on"] and day < season["started_on"]) or (season["ended_on"] and day > season["ended_on"]):
+        raise conflict("作业日期与茬次当前起止日期不符，未恢复；请先核对茬次日期。")
 
 
 def restore_record(record_id: str, user_id: str) -> bool:
@@ -120,13 +197,7 @@ def restore_record(record_id: str, user_id: str) -> bool:
             raise conflict("请先恢复所属地块，再恢复这条单独删除的台账。")
         if record["deleted_at"] is None:
             return False
-        if record["season_id"]:
-            season = conn.execute("SELECT * FROM plot_seasons WHERE id=? AND plot_id=? AND user_id=?", (record["season_id"], record["plot_id"], user_id)).fetchone()
-            if not season:
-                raise conflict("所属茬次关联已变化，未恢复台账，请先核对茬次资料。")
-            if ((season["started_on"] and record["happened_on"] < season["started_on"])
-                    or (season["ended_on"] and record["happened_on"] > season["ended_on"])):
-                raise conflict("作业日期与茬次当前起止日期不符，未恢复；请先核对茬次日期。")
+        _check_record_restore_season(conn, record)
         conn.execute("UPDATE farm_records SET deleted_at=NULL WHERE id=?", (record_id,))
     return True
 

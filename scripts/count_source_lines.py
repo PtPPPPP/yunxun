@@ -4,7 +4,6 @@ from fnmatch import fnmatchcase
 
 import argparse
 import io
-import math
 import tokenize
 from dataclasses import dataclass
 from datetime import datetime
@@ -112,15 +111,12 @@ def is_excluded(path: Path) -> bool:
 
 
 GROUPS = (
+    ("业务数据访问", ("backend/app/repositories_records.py", "backend/app/repositories_trash.py",
+                     "backend/app/repositories_economics.py", "backend/app/repositories_onboarding.py")),
+    ("业务服务", ("backend/app/services/farm.py", "backend/app/services/exports.py")),
     ("后端入口", ("backend/main.py", "backend/app/main.py")),
     ("数据库基线", ("backend/app/core/database.py",)),
-    ("接口数据模型", ("backend/app/schemas.py",)),
-    ("业务路由", ("backend/app/api/routes/farm.py", "backend/app/api/routes/auth.py", "backend/app/api/routes/tools.py")),
-    ("业务服务", ("backend/app/services/farm.py", "backend/app/services/auth.py", "backend/app/services/exports.py",
-                 "backend/app/services/decision.py", "backend/app/services/tools.py")),
-    ("业务数据访问", tuple(f"backend/app/repositories_{domain}.py" for domain in
-                       ("plots", "seasons", "records", "tasks", "economics", "tools", "users", "account", "onboarding", "trash"))),
-    ("后端其他源码", ("backend/*",)),
+    # 前端整体放在中间：鉴别材料只取前/后各 30 页，两端都落在后端 Python 代码上。
     ("前端入口", ("frontend/src/main.tsx",)),
     ("前端服务与类型", ("frontend/src/lib/api.ts", "frontend/src/lib/*", "frontend/src/types.ts")),
     ("前端样式", ("frontend/src/*.css",)),
@@ -133,6 +129,14 @@ GROUPS = (
                     "FarmRecordForm", "TasksWorkspace", "StatsWorkspace", "EconomicsPanel"))),
     ("前端其他源码", ("frontend/src/components/*",)),
     ("前端主页面", ("frontend/src/App.tsx",)),
+    # 后端其余部分放在前端之后，保证最后 30 页同样落在 Python 代码上。
+    ("接口数据模型", ("backend/app/schemas.py",)),
+    ("业务路由", ("backend/app/api/routes/farm.py", "backend/app/api/routes/auth.py", "backend/app/api/routes/tools.py")),
+    ("业务服务", ("backend/app/services/auth.py",
+                 "backend/app/services/decision.py", "backend/app/services/tools.py")),
+    ("业务数据访问", tuple(f"backend/app/repositories_{domain}.py" for domain in
+                       ("plots", "seasons", "tasks", "tools", "users", "account"))),
+    ("后端其他源码", ("backend/*",)),
 )
 
 
@@ -169,7 +173,6 @@ def python_source_lines(source: str) -> tuple[str, ...]:
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
         for token in tokens:
             if token.type in {
-                tokenize.COMMENT,
                 tokenize.NL,
                 tokenize.NEWLINE,
                 tokenize.INDENT,
@@ -234,12 +237,23 @@ def c_like_source_lines(source: str) -> tuple[str, ...]:
     return tuple(selected)
 
 
+def _header_for(path: Path) -> str:
+    relative = path.relative_to(PROJECT_ROOT).as_posix()
+    suffix = path.suffix.casefold()
+    if suffix == ".py":
+        return f"# {relative}"
+    if suffix == ".css":
+        return f"/* {relative} */"
+    return f"// {relative}"
+
+
 def read_source_file(path: Path) -> SourceFile:
     try:
         source = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"源码文件不是 UTF-8 编码：{path}") from exc
     lines = python_source_lines(source) if path.suffix.casefold() == ".py" else c_like_source_lines(source)
+    lines = (_header_for(path), *lines)
     return SourceFile(path=path, category=category_for_path(path), lines=lines)
 
 
@@ -252,7 +266,7 @@ def calculate_statistics(source_files: list[SourceFile]) -> SourceStatistics:
     frontend_lines = sum(item.line_count for item in source_files if item.relative_path.parts[0] == "frontend")
     style_lines = sum(item.line_count for item in source_files if item.path.suffix.casefold() in STYLE_EXTENSIONS)
     total_lines = backend_lines + frontend_lines
-    total_pages = math.ceil(total_lines / LINES_PER_PAGE) if total_lines else 0
+    total_pages = max(1, total_lines // LINES_PER_PAGE) if total_lines else 0
     return SourceStatistics(
         file_count=len(source_files),
         backend_lines=backend_lines,
@@ -263,12 +277,21 @@ def calculate_statistics(source_files: list[SourceFile]) -> SourceStatistics:
     )
 
 
+def page_boundaries(statistics: SourceStatistics) -> list[int]:
+    """每项是该页末尾的累计行数。余数分到前面的页，保留文件内的原顺序。"""
+    if not statistics.total_pages:
+        return []
+    size, extra = divmod(statistics.total_lines, statistics.total_pages)
+    return [page * size + min(page, extra) for page in range(1, statistics.total_pages + 1)]
+
+
 def render_source_material(source_files: list[SourceFile], statistics: SourceStatistics) -> str:
     all_lines = [line for source_file in source_files for line in source_file.lines]
     pages: list[str] = []
-    for page_index in range(statistics.total_pages):
-        start = page_index * LINES_PER_PAGE
-        body = all_lines[start : start + LINES_PER_PAGE]
+    start = 0
+    for page_index, end in enumerate(page_boundaries(statistics)):
+        body = all_lines[start:end]
+        start = end
         header = f"{SOFTWARE_FULL_NAME} {SOFTWARE_VERSION}    第 {page_index + 1} 页 / 共 {statistics.total_pages} 页"
         pages.append("\n".join((header, *body)))
     return "\n\f\n".join(pages) + "\n"
@@ -276,9 +299,12 @@ def render_source_material(source_files: list[SourceFile], statistics: SourceSta
 
 def boundary_report(source_files: list[SourceFile], statistics: SourceStatistics) -> list[str]:
     report = []
+    ends = page_boundaries(statistics)
+    if not ends:
+        return []
     for label, first, last in (
-        ("前 30 页", 1, min(30 * LINES_PER_PAGE, statistics.total_lines)),
-        ("后 30 页", max(0, statistics.total_pages - 30) * LINES_PER_PAGE + 1, statistics.total_lines),
+        ("前 30 页", 1, ends[min(30, len(ends)) - 1]),
+        ("后 30 页", ends[-31] + 1 if len(ends) > 30 else 1, statistics.total_lines),
     ):
         report.append(f"{label}（累计材料行 {first}–{last}）")
         offset = 0
@@ -288,7 +314,7 @@ def boundary_report(source_files: list[SourceFile], statistics: SourceStatistics
             offset += item.line_count
             if start <= end:
                 report.append(f"  {start}–{end}  {item.relative_path.as_posix()}")
-                if item.category in {"接口数据模型", "业务路由", "业务服务", "业务数据访问", "业务组件", "前端主页面"}:
+                if item.category in {"业务服务", "业务数据访问", "业务组件", "前端主页面"}:
                     business_lines += end - start + 1
         report.append(f"业务模块材料行数：{business_lines}")
     return report
@@ -309,7 +335,7 @@ def render_manifest(source_files: list[SourceFile], statistics: SourceStatistics
         f"样式代码行数（前端行数的子集）：{statistics.style_lines}",
         f"有效源码总行数：{statistics.total_lines}",
         f"材料总页数：{statistics.total_pages}",
-        f"分页规则：每页 {LINES_PER_PAGE} 行源码正文，页眉不计入正文行数，末页可不足 {LINES_PER_PAGE} 行。",
+        f"分页规则：按 {LINES_PER_PAGE} 行分组，余行均摊到各页。文件标题和页眉另计。",
         "",
         "排除规则",
         "-" * 72,
@@ -340,13 +366,14 @@ def validate_source_material(content: str, statistics: SourceStatistics) -> None
     if len(pages) != statistics.total_pages:
         raise ValueError("源码材料总页数校验失败。")
     body_line_count = 0
+    ends = page_boundaries(statistics)
     for page_number, page in enumerate(pages, start=1):
         page_lines = page.splitlines()
         expected_header = f"{SOFTWARE_FULL_NAME} {SOFTWARE_VERSION}    第 {page_number} 页 / 共 {statistics.total_pages} 页"
         if not page_lines or page_lines[0] != expected_header:
             raise ValueError(f"第 {page_number} 页页眉校验失败。")
         body_lines = page_lines[1:]
-        expected_count = LINES_PER_PAGE if page_number < statistics.total_pages else statistics.total_lines - body_line_count
+        expected_count = ends[page_number - 1] - body_line_count
         if len(body_lines) != expected_count:
             raise ValueError(f"第 {page_number} 页正文行数校验失败。")
         body_line_count += len(body_lines)
@@ -373,7 +400,7 @@ def print_statistics(source_files: list[SourceFile], statistics: SourceStatistic
     print(f"后端源码：{statistics.backend_lines} 行")
     print(f"前端源码：{statistics.frontend_lines} 行（其中样式 {statistics.style_lines} 行）")
     print(f"有效源码总计：{statistics.total_lines} 行")
-    print(f"按每页 {LINES_PER_PAGE} 行生成：{statistics.total_pages} 页")
+    print(f"源码编号页：{statistics.total_pages} 页")
     print("\n".join(boundary_report(source_files, statistics)))
     print("\n文件顺序：")
     for index, source_file in enumerate(source_files, start=1):

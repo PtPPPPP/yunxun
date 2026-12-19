@@ -1,0 +1,153 @@
+软件著作权源码材料清单
+========================================================================
+软件全称：云寻智慧农业工作台软件
+软件简称：云寻
+版本号：1.0.0
+生成时间：2026-11-25T19:50:53+08:00
+纳入文件数量：84
+后端源码行数：4034
+前端源码行数（含样式）：4782
+样式代码行数（前端行数的子集）：430
+有效源码总行数：8816
+材料总页数：176
+分页规则：按 50 行分组，余行均摊到各页。文件标题和页眉另计。
+
+排除规则
+------------------------------------------------------------------------
+- 依赖与锁文件：node_modules、package-lock.json
+- 测试代码：tests、test、__tests__、test_*.py、*_test.py、*.test.*、*.spec.*
+- 构建与缓存：dist、build、coverage、__pycache__、pytest/mypy/ruff 缓存
+- 环境与工具：.git、虚拟环境、IDE 配置、日志、数据库、上传数据和大型静态资源
+- 自动生成与声明文件：*.d.ts、vite.config.js、vite.config.d.ts
+
+固定排序规则
+------------------------------------------------------------------------
+业务数据访问 → 业务服务 → 后端入口 → 数据库基线 → 前端入口 → 前端服务与类型 → 前端样式 → 前端 Hooks → 前端辅助组件 → 业务组件 → 前端其他源码 → 前端主页面 → 接口数据模型 → 业务路由 → 业务服务 → 业务数据访问 → 后端其他源码
+同一通配规则内按相对路径排序。
+
+实际纳入文件
+------------------------------------------------------------------------
+01. [业务数据访问] backend/app/repositories_records.py | 265 行 | 材料行 1-265
+02. [业务数据访问] backend/app/repositories_trash.py | 196 行 | 材料行 266-461
+03. [业务数据访问] backend/app/repositories_economics.py | 203 行 | 材料行 462-664
+04. [业务数据访问] backend/app/repositories_onboarding.py | 145 行 | 材料行 665-809
+05. [业务服务] backend/app/services/farm.py | 439 行 | 材料行 810-1248
+06. [业务服务] backend/app/services/exports.py | 132 行 | 材料行 1249-1380
+07. [后端入口] backend/main.py | 32 行 | 材料行 1381-1412
+08. [后端入口] backend/app/main.py | 90 行 | 材料行 1413-1502
+09. [数据库基线] backend/app/core/database.py | 184 行 | 材料行 1503-1686
+10. [前端入口] frontend/src/main.tsx | 10 行 | 材料行 1687-1696
+11. [前端服务与类型] frontend/src/lib/api.ts | 94 行 | 材料行 1697-1790
+12. [前端服务与类型] frontend/src/lib/appVersion.ts | 6 行 | 材料行 1791-1796
+13. [前端服务与类型] frontend/src/lib/csvDownload.ts | 35 行 | 材料行 1797-1831
+14. [前端服务与类型] frontend/src/lib/date.ts | 23 行 | 材料行 1832-1854
+15. [前端服务与类型] frontend/src/lib/logoutIntent.ts | 11 行 | 材料行 1855-1865
+16. [前端服务与类型] frontend/src/lib/recordSeason.ts | 12 行 | 材料行 1866-1877
+17. [前端服务与类型] frontend/src/lib/submission.ts | 9 行 | 材料行 1878-1886
+18. [前端服务与类型] frontend/src/lib/taskLedger.ts | 23 行 | 材料行 1887-1909
+19. [前端服务与类型] frontend/src/types.ts | 159 行 | 材料行 1910-2068
+20. [前端样式] frontend/src/styles.css | 430 行 | 材料行 2069-2498
+21. [前端 Hooks] frontend/src/hooks/useAccountGuard.ts | 9 行 | 材料行 2499-2507
+22. [前端 Hooks] frontend/src/hooks/useAsyncGuard.ts | 21 行 | 材料行 2508-2528
+23. [前端 Hooks] frontend/src/hooks/useAuthSession.ts | 204 行 | 材料行 2529-2732
+24. [前端 Hooks] frontend/src/hooks/useDecisionWorkspace.ts | 108 行 | 材料行 2733-2840
+25. [前端 Hooks] frontend/src/hooks/useDialogFocus.ts | 39 行 | 材料行 2841-2879
+26. [前端 Hooks] frontend/src/hooks/useLedgerDialog.tsx | 117 行 | 材料行 2880-2996
+27. [前端 Hooks] frontend/src/hooks/usePlots.ts | 122 行 | 材料行 2997-3118
+28. [前端 Hooks] frontend/src/hooks/useSeasons.ts | 130 行 | 材料行 3119-3248
+29. [前端 Hooks] frontend/src/hooks/useSessionBoundary.tsx | 31 行 | 材料行 3249-3279
+30. [前端 Hooks] frontend/src/hooks/useTasks.ts | 125 行 | 材料行 3280-3404
+31. [前端 Hooks] frontend/src/hooks/useUnsavedChanges.tsx | 58 行 | 材料行 3405-3462
+32. [前端辅助组件] frontend/src/components/AppInfoDialog.tsx | 61 行 | 材料行 3463-3523
+33. [前端辅助组件] frontend/src/components/ConfirmDialog.tsx | 44 行 | 材料行 3524-3567
+34. [前端辅助组件] frontend/src/components/Sidebar.tsx | 49 行 | 材料行 3568-3616
+35. [前端辅助组件] frontend/src/components/TopBar.tsx | 80 行 | 材料行 3617-3696
+36. [前端辅助组件] frontend/src/components/CsvExportButton.tsx | 31 行 | 材料行 3697-3727
+37. [业务组件] frontend/src/components/AuthScreen.tsx | 128 行 | 材料行 3728-3855
+38. [业务组件] frontend/src/components/AccountSecurity.tsx | 116 行 | 材料行 3856-3971
+39. [业务组件] frontend/src/components/GuestAccountPanel.tsx | 101 行 | 材料行 3972-4072
+40. [业务组件] frontend/src/components/HomeWorkspace.tsx | 61 行 | 材料行 4073-4133
+41. [业务组件] frontend/src/components/OnboardingPanel.tsx | 93 行 | 材料行 4134-4226
+42. [业务组件] frontend/src/components/DecisionWorkspace.tsx | 141 行 | 材料行 4227-4367
+43. [业务组件] frontend/src/components/TrashWorkspace.tsx | 70 行 | 材料行 4368-4437
+44. [业务组件] frontend/src/components/PlotsWorkspace.tsx | 414 行 | 材料行 4438-4851
+45. [业务组件] frontend/src/components/RecordSeasonField.tsx | 49 行 | 材料行 4852-4900
+46. [业务组件] frontend/src/components/LedgerWorkspace.tsx | 297 行 | 材料行 4901-5197
+47. [业务组件] frontend/src/components/FarmRecordForm.tsx | 391 行 | 材料行 5198-5588
+48. [业务组件] frontend/src/components/TasksWorkspace.tsx | 230 行 | 材料行 5589-5818
+49. [业务组件] frontend/src/components/StatsWorkspace.tsx | 183 行 | 材料行 5819-6001
+50. [业务组件] frontend/src/components/EconomicsPanel.tsx | 190 行 | 材料行 6002-6191
+51. [前端主页面] frontend/src/App.tsx | 277 行 | 材料行 6192-6468
+52. [接口数据模型] backend/app/schemas.py | 113 行 | 材料行 6469-6581
+53. [业务路由] backend/app/api/routes/farm.py | 272 行 | 材料行 6582-6853
+54. [业务路由] backend/app/api/routes/auth.py | 158 行 | 材料行 6854-7011
+55. [业务路由] backend/app/api/routes/tools.py | 66 行 | 材料行 7012-7077
+56. [业务服务] backend/app/services/auth.py | 106 行 | 材料行 7078-7183
+57. [业务服务] backend/app/services/decision.py | 34 行 | 材料行 7184-7217
+58. [业务服务] backend/app/services/tools.py | 59 行 | 材料行 7218-7276
+59. [业务数据访问] backend/app/repositories_plots.py | 167 行 | 材料行 7277-7443
+60. [业务数据访问] backend/app/repositories_seasons.py | 139 行 | 材料行 7444-7582
+61. [业务数据访问] backend/app/repositories_tasks.py | 104 行 | 材料行 7583-7686
+62. [业务数据访问] backend/app/repositories_tools.py | 122 行 | 材料行 7687-7808
+63. [业务数据访问] backend/app/repositories_users.py | 122 行 | 材料行 7809-7930
+64. [业务数据访问] backend/app/repositories_account.py | 47 行 | 材料行 7931-7977
+65. [后端其他源码] backend/__init__.py | 2 行 | 材料行 7978-7979
+66. [后端其他源码] backend/app/__init__.py | 2 行 | 材料行 7980-7981
+67. [后端其他源码] backend/app/api/deps.py | 22 行 | 材料行 7982-8003
+68. [后端其他源码] backend/app/api/routes/__init__.py | 3 行 | 材料行 8004-8006
+69. [后端其他源码] backend/app/api/routes/system.py | 38 行 | 材料行 8007-8044
+70. [后端其他源码] backend/app/core/audit.py | 33 行 | 材料行 8045-8077
+71. [后端其他源码] backend/app/core/backup.py | 54 行 | 材料行 8078-8131
+72. [后端其他源码] backend/app/core/config.py | 210 行 | 材料行 8132-8341
+73. [后端其他源码] backend/app/core/csrf.py | 18 行 | 材料行 8342-8359
+74. [后端其他源码] backend/app/core/errors.py | 29 行 | 材料行 8360-8388
+75. [后端其他源码] backend/app/core/exceptions.py | 34 行 | 材料行 8389-8422
+76. [后端其他源码] backend/app/core/pagination.py | 22 行 | 材料行 8423-8444
+77. [后端其他源码] backend/app/core/rate_limit.py | 69 行 | 材料行 8445-8513
+78. [后端其他源码] backend/app/core/request_context.py | 16 行 | 材料行 8514-8529
+79. [后端其他源码] backend/app/core/runtime_status.py | 44 行 | 材料行 8530-8573
+80. [后端其他源码] backend/app/core/schema_legacy.py | 66 行 | 材料行 8574-8639
+81. [后端其他源码] backend/app/core/security.py | 27 行 | 材料行 8640-8666
+82. [后端其他源码] backend/app/core/time.py | 7 行 | 材料行 8667-8673
+83. [后端其他源码] backend/app/repositories.py | 90 行 | 材料行 8674-8763
+84. [后端其他源码] backend/app/services/system.py | 53 行 | 材料行 8764-8816
+
+前 30 页（累计材料行 1–1516）
+  1–265  backend/app/repositories_records.py
+  266–461  backend/app/repositories_trash.py
+  462–664  backend/app/repositories_economics.py
+  665–809  backend/app/repositories_onboarding.py
+  810–1248  backend/app/services/farm.py
+  1249–1380  backend/app/services/exports.py
+  1381–1412  backend/main.py
+  1413–1502  backend/app/main.py
+  1503–1516  backend/app/core/database.py
+业务模块材料行数：1380
+后 30 页（累计材料行 7317–8816）
+  7317–7443  backend/app/repositories_plots.py
+  7444–7582  backend/app/repositories_seasons.py
+  7583–7686  backend/app/repositories_tasks.py
+  7687–7808  backend/app/repositories_tools.py
+  7809–7930  backend/app/repositories_users.py
+  7931–7977  backend/app/repositories_account.py
+  7978–7979  backend/__init__.py
+  7980–7981  backend/app/__init__.py
+  7982–8003  backend/app/api/deps.py
+  8004–8006  backend/app/api/routes/__init__.py
+  8007–8044  backend/app/api/routes/system.py
+  8045–8077  backend/app/core/audit.py
+  8078–8131  backend/app/core/backup.py
+  8132–8341  backend/app/core/config.py
+  8342–8359  backend/app/core/csrf.py
+  8360–8388  backend/app/core/errors.py
+  8389–8422  backend/app/core/exceptions.py
+  8423–8444  backend/app/core/pagination.py
+  8445–8513  backend/app/core/rate_limit.py
+  8514–8529  backend/app/core/request_context.py
+  8530–8573  backend/app/core/runtime_status.py
+  8574–8639  backend/app/core/schema_legacy.py
+  8640–8666  backend/app/core/security.py
+  8667–8673  backend/app/core/time.py
+  8674–8763  backend/app/repositories.py
+  8764–8816  backend/app/services/system.py
+业务模块材料行数：661

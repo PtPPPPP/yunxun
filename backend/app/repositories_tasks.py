@@ -52,7 +52,11 @@ def create_farm_task(
     return public_farm_task(dict(row))
 
 
-TASK_VISIBLE = "(t.plot_id IS NULL OR EXISTS (SELECT 1 FROM plots p WHERE p.id=t.plot_id AND p.user_id=t.user_id AND p.deleted_at IS NULL))"
+TASK_VISIBLE = (
+    "(t.plot_id IS NULL OR EXISTS ("
+    "SELECT 1 FROM plots p WHERE p.id=t.plot_id "
+    "AND p.user_id=t.user_id AND p.deleted_at IS NULL))"
+)
 
 
 def get_farm_task(task_id: str) -> dict[str, Any] | None:
@@ -63,7 +67,8 @@ def list_open_farm_tasks(user_id: str) -> list[dict[str, Any]]:
     """未完成待办，按到期日升序；同一到期日再按创建时间保证顺序稳定。"""
     with get_connection() as conn:
         rows = conn.execute(
-            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE + " AND t.done_at IS NULL ORDER BY t.due_on ASC, t.id ASC",
+            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE
+            + " AND t.done_at IS NULL ORDER BY t.due_on ASC, t.id ASC",
             (user_id,),
         ).fetchall()
     return [public_farm_task(dict(row)) for row in rows]
@@ -72,7 +77,8 @@ def list_open_farm_tasks(user_id: str) -> list[dict[str, Any]]:
 def list_recent_done_farm_tasks(user_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
     with get_connection() as conn:
         rows = conn.execute(
-            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE + " AND t.done_at IS NOT NULL ORDER BY t.done_at DESC LIMIT ?",
+            FARM_TASK_SELECT + " WHERE t.user_id = ? AND " + TASK_VISIBLE
+            + " AND t.done_at IS NOT NULL ORDER BY t.done_at DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
     return [public_farm_task(dict(row)) for row in rows]

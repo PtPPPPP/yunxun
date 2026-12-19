@@ -103,13 +103,16 @@ def list_plots(user_id: str, *, reference_date: str | None = None) -> list[dict[
                 s.started_on AS season_started_on,
                 s.ended_on AS season_ended_on,
                 (
-                    SELECT COUNT(*) FROM farm_records r WHERE r.plot_id = p.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
+                    SELECT COUNT(*) FROM farm_records r
+                    WHERE r.plot_id = p.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
                 ) AS record_count,
                 (
-                    SELECT COUNT(*) FROM farm_records r WHERE r.season_id = s.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
+                    SELECT COUNT(*) FROM farm_records r
+                    WHERE r.season_id = s.id AND r.user_id=p.user_id AND r.deleted_at IS NULL
                 ) AS season_record_count,
                 (
-                    SELECT COUNT(*) FROM farm_tasks t WHERE t.plot_id = p.id AND t.user_id=p.user_id AND t.done_at IS NULL
+                    SELECT COUNT(*) FROM farm_tasks t
+                    WHERE t.plot_id = p.id AND t.user_id=p.user_id AND t.done_at IS NULL
                 ) AS open_task_count
             FROM plots p
             LEFT JOIN plot_seasons s ON s.id = (
@@ -139,7 +142,10 @@ def list_plots(user_id: str, *, reference_date: str | None = None) -> list[dict[
 
 def count_plots(user_id: str) -> int:
     with get_connection() as conn:
-        row = conn.execute("SELECT COUNT(*) AS total FROM plots WHERE user_id = ? AND deleted_at IS NULL", (user_id,)).fetchone()
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM plots WHERE user_id = ? AND deleted_at IS NULL",
+            (user_id,),
+        ).fetchone()
     return int(row["total"]) if row else 0
 
 
@@ -175,7 +181,9 @@ def update_plot_with_active_season(
         return plot
 
 
-def delete_plot_with_records(plot_id: str, user_id: str | None = None, expected_revision: str | None = None) -> tuple[int, int]:
+def delete_plot_with_records(
+    plot_id: str, user_id: str | None = None, expected_revision: str | None = None,
+) -> tuple[int, int]:
     from backend.app.repositories_trash import trash_plot
     impact = trash_plot(plot_id, user_id, expected_revision)
     return impact["record_count"], impact["task_count"]

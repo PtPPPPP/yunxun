@@ -82,7 +82,11 @@ def upgrade_guest_account(
         if not current:
             raise not_found("账号不存在。")
         if not current["is_guest"]:
-            raise AppError(code=ErrorCode.GUEST_ALREADY_UPGRADED, message="账号已经保存，不能重复升级。请使用正式账号登录。", status_code=409)
+            raise AppError(
+                code=ErrorCode.GUEST_ALREADY_UPGRADED,
+                message="账号已经保存，不能重复升级。请使用正式账号登录。",
+                status_code=409,
+            )
         try:
             conn.execute("""UPDATE users SET username=?, password_hash=?, display_name=?, is_guest=0, updated_at=?
                 WHERE id=? AND is_guest=1""", (username, password_hash, display_name, timestamp, user_id))
@@ -97,7 +101,10 @@ def upgrade_guest_account(
     return dict(row)
 
 
-def create_auth_token(user_id: str, token_hash: str, expires_at: str, *, expected_password_hash: str | None = None) -> None:
+def create_auth_token(
+    user_id: str, token_hash: str, expires_at: str, *,
+    expected_password_hash: str | None = None,
+) -> None:
     with get_connection() as conn:
         if expected_password_hash is not None:
             # 登录校验与插入之间可能发生改密；写锁下复核，防止撤销后补发旧凭据会话。

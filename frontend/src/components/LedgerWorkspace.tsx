@@ -67,6 +67,11 @@ export function LedgerWorkspace({ plots, seasons, initialFilters, onError, onRec
   const requestLeave = useRequestLeave();
   const sessionCurrent = useSessionGuard();
 
+  const isCurrentList = useCallback(
+    (version: number) => version === listVersion.current && sessionCurrent(),
+    [sessionCurrent],
+  );
+
   const refreshRecords = useCallback(async () => {
     if (!sessionCurrent()) return;
     const version = ++listVersion.current;
@@ -75,15 +80,15 @@ export function LedgerWorkspace({ plots, seasons, initialFilters, onError, onRec
     setLoading(true);
     try {
       const data = await fetchRecordPage(filters);
-      if (version !== listVersion.current || !sessionCurrent()) return;
+      if (!isCurrentList(version)) return;
       setRecords(data.records);
       setPagination(data.pagination);
     } catch (error) {
-      if (version === listVersion.current && sessionCurrent()) onError(getErrorMessage(error));
+      if (isCurrentList(version)) onError(getErrorMessage(error));
     } finally {
-      if (version === listVersion.current && sessionCurrent()) setLoading(false);
+      if (isCurrentList(version)) setLoading(false);
     }
-  }, [filters, onError, sessionCurrent]);
+  }, [filters, isCurrentList, onError, sessionCurrent]);
 
   useEffect(() => {
     void refreshRecords();
@@ -105,11 +110,11 @@ export function LedgerWorkspace({ plots, seasons, initialFilters, onError, onRec
     setLoadingMore(true);
     try {
       const data = await fetchRecordPage(filters, pagination.next_cursor);
-      if (version !== listVersion.current || !sessionCurrent()) return;
+      if (!isCurrentList(version)) return;
       setRecords((current) => [...current, ...data.records]);
       setPagination(data.pagination);
     } catch (error) {
-      if (version === listVersion.current && sessionCurrent()) onError(getErrorMessage(error));
+      if (isCurrentList(version)) onError(getErrorMessage(error));
     } finally {
       loadMoreInFlight.current = false;
       setLoadingMore(false);

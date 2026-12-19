@@ -5,8 +5,14 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from backend.app.api.deps import get_client_host, get_current_user, get_session_reference
 from backend.app.core.exceptions import success_payload
 from backend.app.repositories import public_user
-from backend.app.schemas import GuestUpgradeRequest, LoginRequest, LogoutRequest, ProfileUpdateRequest, RegisterRequest, PasswordChangeRequest, PasswordProofRequest, PasswordRecoveryRequest
-from backend.app.services.auth import get_current_user_from_header, guest_login, login_user, logout_user, register_user, update_profile, upgrade_guest_user
+from backend.app.schemas import (
+    GuestUpgradeRequest, LoginRequest, LogoutRequest, ProfileUpdateRequest, RegisterRequest,
+    PasswordChangeRequest, PasswordProofRequest, PasswordRecoveryRequest,
+)
+from backend.app.services.auth import (
+    get_current_user_from_header, guest_login, login_user, logout_user, register_user,
+    update_profile, upgrade_guest_user,
+)
 from backend.app.core.rate_limit import InMemoryRateLimiter
 from backend.app.core.security import safe_fingerprint
 from backend.app.core.config import get_settings
@@ -33,7 +39,9 @@ def _clear_browser_session(response: Response) -> None:
 
 
 @router.post("/change-password")
-def change_password_api(request: PasswordChangeRequest, response: Response, user: dict = Depends(get_current_user)) -> dict[str, object]:
+def change_password_api(
+    request: PasswordChangeRequest, response: Response, user: dict = Depends(get_current_user),
+) -> dict[str, object]:
     _limit_credential_proof(user["id"])
     manage_credentials(user, request.current_password, new_password=request.new_password)
     _clear_browser_session(response)
@@ -42,7 +50,9 @@ def change_password_api(request: PasswordChangeRequest, response: Response, user
 
 
 @router.post("/recovery-code")
-def recovery_code_api(request: PasswordProofRequest, response: Response, user: dict = Depends(get_current_user)) -> dict[str, object]:
+def recovery_code_api(
+    request: PasswordProofRequest, response: Response, user: dict = Depends(get_current_user),
+) -> dict[str, object]:
     _limit_credential_proof(user["id"])
     code = manage_credentials(user, request.current_password)
     response.headers["Cache-Control"] = "no-store"
@@ -51,7 +61,10 @@ def recovery_code_api(request: PasswordProofRequest, response: Response, user: d
 
 
 @router.post("/recover-password")
-def recover_password_api(request: PasswordRecoveryRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+def recover_password_api(
+    request: PasswordRecoveryRequest, response: Response,
+    client_host: str = Depends(get_client_host),
+) -> dict[str, object]:
     _limit_auth(client_host)
     credential_rate_limiter.cleanup()
     # 存在、不存在、访客和未启用恢复的账号走同一限流与错误路径。
@@ -74,12 +87,22 @@ def _limit_auth(client_host: str) -> None:
 
 def _set_browser_session(response: Response, token: str) -> None:
     settings = get_settings()
-    response.set_cookie("yunxun_session", token, httponly=True, secure=settings.cookie_secure, samesite=settings.cookie_same_site, path="/", max_age=settings.token_hours * 3600)
-    response.set_cookie(CSRF_COOKIE_NAME, create_csrf_token(), httponly=False, secure=settings.cookie_secure, samesite=settings.cookie_same_site, path="/", max_age=settings.token_hours * 3600)
+    response.set_cookie(
+        "yunxun_session", token,
+        httponly=True, secure=settings.cookie_secure, samesite=settings.cookie_same_site,
+        path="/", max_age=settings.token_hours * 3600,
+    )
+    response.set_cookie(
+        CSRF_COOKIE_NAME, create_csrf_token(),
+        httponly=False, secure=settings.cookie_secure, samesite=settings.cookie_same_site,
+        path="/", max_age=settings.token_hours * 3600,
+    )
 
 
 @router.post("/register")
-def register_api(request: RegisterRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+def register_api(
+    request: RegisterRequest, response: Response, client_host: str = Depends(get_client_host),
+) -> dict[str, object]:
     _limit_auth(client_host)
     payload = register_user(request.username, request.password, request.display_name)
     _set_browser_session(response, str(payload["token"]))
@@ -89,12 +112,18 @@ def register_api(request: RegisterRequest, response: Response, client_host: str 
 @router.get("/csrf", include_in_schema=False)
 def csrf_api(response: Response) -> dict[str, object]:
     settings = get_settings()
-    response.set_cookie(CSRF_COOKIE_NAME, create_csrf_token(), httponly=False, secure=settings.cookie_secure, samesite=settings.cookie_same_site, path="/", max_age=settings.token_hours * 3600)
+    response.set_cookie(
+        CSRF_COOKIE_NAME, create_csrf_token(),
+        httponly=False, secure=settings.cookie_secure, samesite=settings.cookie_same_site,
+        path="/", max_age=settings.token_hours * 3600,
+    )
     return success_payload(message="CSRF token issued")
 
 
 @router.post("/login")
-def login_api(request: LoginRequest, response: Response, client_host: str = Depends(get_client_host)) -> dict[str, object]:
+def login_api(
+    request: LoginRequest, response: Response, client_host: str = Depends(get_client_host),
+) -> dict[str, object]:
     _limit_auth(client_host)
     payload = login_user(request.username, request.password)
     _set_browser_session(response, str(payload["token"]))
@@ -110,7 +139,11 @@ def guest_login_api(response: Response, client_host: str = Depends(get_client_ho
 
 
 @router.post("/logout")
-def logout_api(http_request: Request, response: Response, authorization: str | None = Header(default=None), request: LogoutRequest | None = None) -> dict[str, object]:
+def logout_api(
+    http_request: Request, response: Response,
+    authorization: str | None = Header(default=None),
+    request: LogoutRequest | None = None,
+) -> dict[str, object]:
     current_session = get_session_reference(http_request, authorization)
     if request and current_session and not secrets.compare_digest(request.session_id, current_session):
         raise HTTPException(status_code=409, detail="当前会话已变化，旧退出请求不能退出新会话。")
@@ -142,7 +175,10 @@ def upgrade_guest_api(
 
 
 @router.get("/me", include_in_schema=False)
-def auth_me_api(user: dict[str, str] = Depends(get_current_user), session_id: str = Depends(get_session_reference)) -> dict[str, object]:
+def auth_me_api(
+    user: dict[str, str] = Depends(get_current_user),
+    session_id: str = Depends(get_session_reference),
+) -> dict[str, object]:
     return success_payload(user=public_user(user), session_id=session_id)
 
 

@@ -13,6 +13,7 @@ from backend.app.repositories_economics import (
     _economics_row,
     list_farm_record_years,
     list_harvest_safety,
+    read_economics_summary,
     summarize_farm_economics,
 )
 from backend.app.repositories_plots import (

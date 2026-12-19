@@ -186,6 +186,37 @@ class TrashTestCase(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/trash/plots/{self.plot['id']}", params={"confirm": True}).status_code, 422)
         self.assertEqual(len(self.contents()["plots"]), 1)
 
+    def test_purging_independent_record_invalidates_plot_confirmation(self):
+        record = self.seed()
+        self.assertEqual(self.client.delete(f"/api/farm-records/{record['id']}").status_code, 200)
+        self.assertEqual(self.delete_plot().status_code, 200)
+        contents = self.contents()
+        plot_id = self.plot["id"]
+        old_revision = contents["plots"][0]["revision"]
+        record_revision = contents["records"][0]["revision"]
+
+        self.assertEqual(self.purge("records", record["id"], record_revision).status_code, 200)
+        remaining = self.snapshot()
+        self.assertEqual(self.purge("plots", plot_id, old_revision).status_code, 409)
+        self.assertEqual(self.snapshot(), remaining)
+        updated = self.contents()["plots"][0]
+        self.assertEqual(updated["record_count"], 2)
+        self.assertEqual(self.purge("plots", plot_id, updated["revision"]).status_code, 200)
+
+    def test_independently_trashed_record_checks_missing_season_on_its_own_restore(self):
+        record = self.record()
+        self.assertEqual(self.client.delete(f"/api/farm-records/{record['id']}").status_code, 200)
+        self.assertEqual(self.delete_plot().status_code, 200)
+        with get_connection() as conn:
+            conn.execute("UPDATE farm_records SET season_id='missing' WHERE id=?", (record["id"],))
+
+        restored = self.restore("plots", self.plot["id"])
+        self.assertEqual(restored.status_code, 200)
+        self.assertTrue(restored.json()["changed"])
+        before = self.snapshot()
+        self.assertEqual(self.restore("records", record["id"]).status_code, 409)
+        self.assertEqual(self.snapshot(), before)
+
     def test_permanent_plot_cleanup_removes_all_children_including_separately_trashed(self):
         record = self.seed()
         self.client.delete(f"/api/farm-records/{record['id']}")

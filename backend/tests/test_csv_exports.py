@@ -157,6 +157,20 @@ class CsvExportsTestCase(unittest.TestCase):
         self.assertEqual(rows[0]["已记录收支差额（元）"], "-30.0")
         self.assertIn("未记录的人工、地租", rows[0]["核算说明"])
 
+    def test_empty_selected_season_exports_a_zero_summary_but_no_detail_rows(self):
+        filters = {"season_id": self.second["id"], "year": 2026, "data_scope": "real"}
+        detail_response, details = self.export(**filters)
+        self.assertEqual(details, [])
+        summary_response, rows = self.export(summary=True, **filters)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["记录次数"], "0")
+        for column in ("已记录支出（元）", "已记录产量（公斤）", "已记录收入（元）"):
+            self.assertEqual(row[column], "0.0")
+        self.assertEqual((row["作业年份"], row["统计数据来源"]), ("2026", "真实记录"))
+        for response in (detail_response, summary_response):
+            self.assertEqual(int(response.headers["content-length"]), len(response.content))
+
     def test_historical_cross_year_summary_and_detail_match_api(self):
         self.record(cost=30)
         self.record(kind="采收", yield_kg=100, unit_price=2, cost=0, happened_on="2026-01-01")
